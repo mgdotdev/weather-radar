@@ -6,13 +6,9 @@ import os
 import time
 import zlib
 
-from weather_radar.server.api.models.utils import datetime_from_time, time_t
-
-from weather_radar.lib.models import model_from_type, ensemble_kinds, weather_source
-from weather_radar.lib.models.accumulation import AccumulationEnsemble
-from weather_radar.lib.models.observation import ObservationEnsemble
+from weather_radar.lib.models import ensemble_kinds
 from weather_radar.lib.area import MapCoordinate, CoordinateArea
-from weather_radar.lib.models.utils import BoundsError, clamp_value
+from weather_radar.lib.models.utils import BoundsError
 from weather_radar.lib import framing
 
 
@@ -50,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 # When set (any truthy value), emit a per-request timing summary for the
 # series-stream sweep at WARNING — useful for diagnosing first-frame latency
-# (NOAA warm vs. spline fit vs. evaluation). Off by default to avoid per-request
+# (spline fit vs. evaluation). Off by default to avoid per-request
 # log noise in normal operation.
 _TIMING = bool(os.environ.get("WR_STREAM_TIMING"))
 
@@ -60,91 +56,33 @@ router = APIRouter(prefix="/models")
 # attribute each ensemble predicts is supplied separately (the `{model}` path
 # segment), so e.g. kind="observation" + model="temperature" produces a
 # temperature heatmap, while kind="accumulation" + model="quantitative-precipitation"
-# produces a precipitation heatmap.
-#
-# The CONCRETE classes depend on the configured weather source
-# (WR_WEATHER_SOURCE): NBM GRIB (default), NDFD GRIB, or gridpoints JSON.
-# ENSEMBLE_KINDS is a function (not a static dict) so a source change is picked
-# up without a reimport. Callers resolve with ENSEMBLE_KINDS().get(kind, <default>).
+# produces a precipitation heatmap. ENSEMBLE_KINDS is a function (not a static
+# dict) so tests can substitute it.
 def ENSEMBLE_KINDS():
     return ensemble_kinds()
 
 
-# True when the active weather source samples a GRIB grid directly (NDFD or
-# NBM) rather than the NOAA /gridpoints JSON. These ensembles sample the area's
-# lattice points directly (no WFO gridpoint resolution), so the hot series path
-# branches on this to iterate the ensemble's points instead of
-# area.iter_gridpoints().
-def _is_ndfd():
-    return weather_source() in ("ndfd", "nbm")
+def ensemble_class_for(kind):
+    """The ensemble class for a public `kind`; an unknown kind means accumulation."""
+    kinds = ENSEMBLE_KINDS()
+    cls = kinds.get(kind)
+    return cls if cls is not None else kinds["accumulation"]
 
 
 @router.get("/{model}/params/{param}", response_class=JSONResponse)
-def models(model: str, param: str, lat: float, lon: float, time: time_t=None, dt:int=0, counts: int=-1):
+def models(model: str, param: str, lat: float, lon: float, dt: int = 0):
     """Single-point time series for the forecast graph. `model` here is the
-    KIND ("observation"/"accumulation"); `param` is the attribute. Returns a
-    GeoJSON FeatureCollection (verbose predict) so the graph can plot value vs.
-    time.
+    KIND ("observation"/"accumulation"/"aqi"); `param` is the attribute. Returns a
+    GeoJSON FeatureCollection so the graph can plot value vs. time.
 
-    SOURCE-AWARE: this must use the SAME data source as the map, else the graph
-    disagrees with the map (e.g. under WR_WEATHER_SOURCE=ndfd the map shows
-    NDFD snowfall while the JSON single-point model reads a different —
-    possibly empty — /gridpoints series). For NDFD we fit a minimal area at the
-    point through the source's ensemble (so accumulation gets the cumulative
-    integration too) and evaluate its nearest lattice point."""
-    dtime = datetime_from_time(time, dt=dt, counts=counts)
-    coord = MapCoordinate(lat, lon)
-    from datetime import timedelta
-
-    if model == "aqi" or weather_source() in ("ndfd", "nbm"):
-        # AQI (NAQFC) is its own gridded source whatever the weather source is.
-        # NDFD/NBM are area/ensemble-based. Sample the point the SAME way the map
-        # does: an inverse-distance-weighted blend of the area's lattice points
-        # (mirroring the client's buildField IDW), NOT just the single nearest
-        # lattice point — the nearest cell may be a no-data (fill) cell that the
-        # map's IDW skips, which is why a single-cell graph read 0 while the map
-        # showed the blended neighbors' snow. Graph the WHOLE forecast window.
-        # Answered from the point-series cache when it holds this data (a file
-        # read — no grid parse), else computed and cached for the next request.
-        from weather_radar.server.pointseries import point_series
-        return point_series(model, param, lat, lon, dt)
-
-    model_class = model_from_type(model)
-    m = model_class.from_map_coordinate(coord, param)
-    fc = m.predict(dtime, verbose=True)
-    # Normalize feature timestamps to UTC epoch-ms so the graph renders them in
-    # the USER'S browser-local zone (matching the NDFD/NBM path above and the
-    # map). The gridpoints models emit `time` as an ISO string (aware local or
-    # naive); convert to an absolute-instant epoch-ms here.
-    return _features_time_to_epoch_ms(fc)
-
-
-def _features_time_to_epoch_ms(fc):
-    """Rewrite each feature's properties.time (an ISO-8601 string) to UTC epoch
-    milliseconds, in place. A naive string (no offset) is assumed to be in the
-    server's local zone (that's how the model built it via .astimezone()), so
-    it's made aware before converting. Leaves non-string/unparseable values
-    untouched. Returns the same `fc` for convenience."""
-    from datetime import datetime
-    try:
-        feats = fc.get("features") or []
-    except AttributeError:
-        return fc
-    for ft in feats:
-        props = ft.get("properties") if isinstance(ft, dict) else None
-        if not props or "time" not in props:
-            continue
-        tv = props["time"]
-        if not isinstance(tv, str):
-            continue  # already epoch-ms (or unexpected) — leave as is
-        try:
-            d = datetime.fromisoformat(tv)
-            if d.tzinfo is None:
-                d = d.astimezone()  # assume server-local for a naive stamp
-            props["time"] = int(d.timestamp() * 1000)
-        except Exception:
-            pass
-    return fc
+    The point is sampled the SAME way the map does: an inverse-distance-weighted
+    blend of the area's lattice points (mirroring the client's buildField IDW),
+    NOT just the single nearest lattice point — the nearest cell may be a no-data
+    (fill) cell that the map's IDW skips. The whole forecast window is graphed.
+    Answered from the point-series cache when it holds this data (a file read — no
+    grid parse), else computed and cached for the next request."""
+    from weather_radar.server.pointseries import point_series
+    return point_series(model, param, lat, lon, dt)
 
 
 # IDW params mirrored from the client raster (map.html buildField), so the
@@ -155,10 +93,10 @@ _IDW_EPS = 0.015 * 0.015
 
 def _point_series(kind, param, lat, lon, dt):
     """Compute the graph series for one point from whichever gridded source
-    backs `kind`: the NAQFC air-quality grid for "aqi", else the NBM/NDFD GRIB."""
+    backs `kind`: the NAQFC air-quality grid for "aqi", else the NBM GRIB."""
     if kind == "aqi":
         return _aqi_point_series(param, lat, lon, dt)
-    return _grib_point_series(kind, param, lat, lon, dt)
+    return _nbm_point_series(kind, param, lat, lon, dt)
 
 
 def _aqi_point_series(pollutant, lat, lon, dt):
@@ -201,19 +139,19 @@ def _aqi_point_series(pollutant, lat, lon, dt):
     return {"type": "FeatureCollection", "features": features}
 
 
-def _grib_point_series(kind, param, lat, lon, dt):
-    """Compute the graph series for one point from the GRIB source (NBM/NDFD):
-    the single-point FeatureCollection the graph and forecast pages plot."""
+def _nbm_point_series(kind, param, lat, lon, dt):
+    """Compute the graph series for one point from the NBM GRIB: the
+    single-point FeatureCollection the graph and forecast pages plot."""
     coord = MapCoordinate(lat, lon)
-    ensemble_class = ENSEMBLE_KINDS().get(kind, AccumulationEnsemble)
+    ensemble_class = ensemble_class_for(kind)
     area = CoordinateArea(coord, 1, 1)
     ensemble = ensemble_class(area, param)
-    return _ndfd_point_series(ensemble, coord, param, dt)
+    return _blended_point_series(ensemble, coord, param, dt)
 
 
-def _ndfd_point_series(ensemble, coord, param, dt):
+def _blended_point_series(ensemble, coord, param, dt):
     """A verbose FeatureCollection time series at `coord`, IDW-blended from the
-    NDFD ensemble's lattice points over the forecast window (stepped by dt,
+    ensemble's lattice points over the forecast window (stepped by dt,
     fallback 1h). Matches the map's interpolation so the graph agrees with the
     heatmap at the pinned point."""
     from datetime import datetime, timedelta
@@ -264,13 +202,11 @@ def _ndfd_point_series(ensemble, coord, param, dt):
                 y = f(secs).item()
             except Exception:
                 continue
-            if y < 0:
-                y = 0.0
             w = 1.0 / (d2 + _IDW_EPS)
             num += w * y
             den += w
         if den > 0:
-            val = clamp_value(param, num / den)
+            val = num / den
             # Emit the timestamp as UTC (epoch ms) so the client renders it in
             # the USER'S browser-local zone. `t` is a server-local aware
             # datetime; .timestamp() gives the absolute instant regardless of
@@ -288,13 +224,12 @@ def _ndfd_point_series(ensemble, coord, param, dt):
 
 
 # --- Point summary (/api/models/point) --------------------------------------
-# A compact, source-agnostic "what's the weather at this lat/lon" endpoint,
+# A compact "what's the weather at this lat/lon" endpoint,
 # meant for machine consumers (Home Assistant REST sensors, scripts) rather
 # than the browser map. Unlike /{model}/params/{param} (one attribute, verbose
 # GeoJSON FeatureCollection), this returns ALL the common attributes in one
 # call as a flat JSON object of {key: {value, uom}}, with an optional `hourly`
-# array. It works across every weather source (gridpoints / ndfd / nbm) by
-# reusing the same per-source sampling the graph uses.
+# array. It samples the same way the graph does.
 
 # Public key -> (kind, kebab-case attribute). The key is the stable name a
 # consumer templates against; the attribute is the internal model param. Keys
@@ -307,91 +242,63 @@ _POINT_ATTRIBUTES = {
     "sky_cover":                 ("observation", "sky-cover"),
     "wind_speed":                ("observation", "wind-speed"),
     "wind_gust":                 ("observation", "wind-gust"),
-    "probability_of_precipitation": ("observation", "probability-of-precipitation"),
     "quantitative_precipitation": ("accumulation", "quantitative-precipitation"),
     "snowfall_amount":           ("accumulation", "snowfall-amount"),
-    "ice_accumulation":          ("accumulation", "ice-accumulation"),
 }
 
 
 def _point_sampler(kind, param, coord):
     """Return (sample_fn, uom, start_dt, end_dt) for one (kind, param) at
-    `coord`, or None if the active source has no data for it.
+    `coord`, or None if there is no data for it.
 
-    `sample_fn(when: datetime) -> float|None` evaluates the attribute at a
-    time, source-aware: gridpoints uses the single resolved gridpoint's fitted
-    spline; ndfd/nbm uses the IDW blend of the area's lattice points (matching
-    the map / graph). Clamps to the attribute's physical range and returns None
-    when `when` is outside the forecast window or the point can't be sampled.
+    `sample_fn(when: datetime) -> float|None` evaluates the attribute at a time as
+    the IDW blend of the area's lattice points (matching the map / graph). Clamps
+    to the attribute's physical range and returns None when `when` is outside the
+    forecast window or the point can't be sampled.
     """
-    from datetime import datetime
-
-    if weather_source() in ("ndfd", "nbm"):
-        ensemble_class = ENSEMBLE_KINDS().get(kind, AccumulationEnsemble)
-        area = CoordinateArea(coord, 1, 1)
-        ensemble = ensemble_class(area, param)
-        try:
-            models = list(ensemble.iter_points())
-        except Exception:
-            return None
-        pts = []  # (d2, f, start_dt, end_dt)
-        uom = ""
-        start_dt = end_dt = None
-        for m in models:
-            try:
-                st, et, center, f, u, _x = m.model
-            except Exception:
-                continue
-            d2 = (center.lat - coord.lat) ** 2 + (center.lon - coord.lon) ** 2
-            pts.append((d2, f, st, et))
-            uom = uom or u
-            if start_dt is None or st < start_dt:
-                start_dt = st
-            if end_dt is None or et > end_dt:
-                end_dt = et
-        if not pts or start_dt is None:
-            return None
-        scored = sorted(pts, key=lambda t: t[0])[:_IDW_K]
-
-        def sample(when):
-            if when < start_dt or when > end_dt:
-                return None
-            num = den = 0.0
-            for d2, f, st, et in scored:
-                if when < st or when > et:
-                    continue
-                try:
-                    y = f((when - st).total_seconds()).item()
-                except Exception:
-                    continue
-                if y < 0:
-                    y = 0.0
-                w = 1.0 / (d2 + _IDW_EPS)
-                num += w * y
-                den += w
-            if den <= 0:
-                return None
-            return clamp_value(param, num / den)
-
-        return sample, uom, start_dt, end_dt
-
-    # gridpoints (default): resolve the single gridpoint and fit its spline.
-    model_class = model_from_type(kind)
+    ensemble_class = ensemble_class_for(kind)
+    area = CoordinateArea(coord, 1, 1)
+    ensemble = ensemble_class(area, param)
     try:
-        m = model_class.from_map_coordinate(coord, param)
-        start_dt, end_dt, _center, f, uom, _expiry = m.model
+        models = list(ensemble.iter_points())
     except Exception:
         return None
+    pts = []  # (d2, f, start_dt, end_dt)
+    uom = ""
+    start_dt = end_dt = None
+    for m in models:
+        try:
+            st, et, center, f, u, _x = m.model
+        except Exception:
+            continue
+        d2 = (center.lat - coord.lat) ** 2 + (center.lon - coord.lon) ** 2
+        pts.append((d2, f, st, et))
+        uom = uom or u
+        if start_dt is None or st < start_dt:
+            start_dt = st
+        if end_dt is None or et > end_dt:
+            end_dt = et
+    if not pts or start_dt is None:
+        return None
+    scored = sorted(pts, key=lambda t: t[0])[:_IDW_K]
 
     def sample(when):
-        when_local = when.astimezone()
-        if when_local < start_dt or when_local > end_dt:
+        if when < start_dt or when > end_dt:
             return None
-        try:
-            y = f((when_local - start_dt).total_seconds()).item()
-        except Exception:
+        num = den = 0.0
+        for d2, f, st, et in scored:
+            if when < st or when > et:
+                continue
+            try:
+                y = f((when - st).total_seconds()).item()
+            except Exception:
+                continue
+            w = 1.0 / (d2 + _IDW_EPS)
+            num += w * y
+            den += w
+        if den <= 0:
             return None
-        return clamp_value(param, y)
+        return num / den
 
     return sample, uom, start_dt, end_dt
 
@@ -407,7 +314,7 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
                   `hours` hours (capped at 168 / 7 days).
       step      : hourly sampling step in seconds (default 3600; min 600).
       attrs     : optional comma-separated subset of attribute keys (e.g.
-                  "temperature,probability_of_precipitation"); default is all.
+                  "temperature,wind_speed"); default is all.
 
     Returns:
       {
@@ -415,12 +322,11 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
         "current": {"temperature": {"value": 54.2, "uom": "degF"}, ...},
         "hourly":  [ {"time": "...", "values": {"temperature": {...}, ...}}, ... ]
       }
-    Attributes the active source can't provide are present with a null value
+    Attributes the source can't provide are present with a null value
     (graceful no-op), so the response shape is stable. Values are numbers in
-    the source's native unit (`uom`); temperature is degF (the model's
-    built-in degC->degF wrapper), others are NOAA/GRIB native (e.g. PoP %,
-    QPF mm). A point outside NOAA coverage yields all-null values with a 200
-    (not a 404) so a consumer can distinguish "no coverage" from an error.
+    the unit given as `uom` (temperature is degF, precipitation inches, wind mph).
+    A point outside coverage yields all-null values with a 200 (not a 404) so a
+    consumer can distinguish "no coverage" from an error.
     """
     from datetime import datetime, timedelta
 
@@ -487,7 +393,7 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
         "meta": {
             "lat": lat,
             "lon": lon,
-            "source": weather_source(),
+            "source": "nbm",
             "generated": now.astimezone().isoformat(),
             "window": {
                 "start": win_start.astimezone().isoformat() if win_start else None,
@@ -499,97 +405,50 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
     }
 
 
-@router.get("/prefetch", status_code=204)
-def prefetch(lat: float, lon: float, width: float|None=None, height: float|None=None):
-    coord = MapCoordinate(lat, lon)
-    if width or height:
-        area = CoordinateArea(coord, width, height)
-        area.cache()
-
-
 @router.get("/prefetch/stream")
 def prefetch_stream(lat: float, lon: float, width: float=1, height: float=1,
                     model: str=None, dt: int=0, kind: str="accumulation"):
     """Stream prefetch progress as NDJSON (one JSON object per line) while the
-    area's data is fetched from NOAA. Each line is
-    {"phase": "points"|"gridpoints", "done": N, "total": M} so the client can
-    show a live completed/total fraction. Phases run in order; the final line
-    of each phase has done == total.
+    layer's forecast grid is loaded. Each line is
+    {"phase": "data", "done": N, "total": M} so the client can show progress.
 
     BUNDLE SHORT-CIRCUIT: if a precomputed bundle exists for (model, area,
-    kind) — a WATCHED url — the area's NOAA data need not be resolved/fetched
-    at all (every frame is already computed in the bundle). In that case we
-    emit a single {"phase":"bundle","range":{...}} line carrying the bundle's
-    color range + forecast window and return immediately — the client then
-    skips /type/range and streams the precomputed frames. This is what makes a
-    watched url jump straight to animation (no resolve, no fetch, no range
-    round-trip)."""
-    coord = MapCoordinate(lat, lon)
-    area = CoordinateArea(coord, width, height)
+    kind) — a WATCHED url — nothing needs loading at all (every frame is already
+    computed in the bundle). In that case we emit a single
+    {"phase":"bundle","range":{...}} line carrying the bundle's color range +
+    forecast window and return immediately — the client then skips /type/range
+    and streams the precomputed frames. This is what makes a watched url jump
+    straight to animation (no fetch, no range round-trip)."""
 
     def generate():
-        # Watched-url fast path: a matching bundle means no resolve/fetch.
-        if model is not None:
-            try:
-                from weather_radar.server.bundle import read_bundle_range
-                rng = read_bundle_range(model, lat, lon, width, height, kind)
-                if rng is not None:
-                    yield json.dumps({"phase": "bundle", "range": rng}) + "\n"
-                    return
-            except Exception:
-                pass  # fall through to the normal resolve/fetch
-
-        # GRIB grid source (NDFD or NBM): there are no NOAA /points or
-        # /gridpoints to resolve — the national element GRIB is fetched
-        # (writer-owned) and sampled in the fit. Warm the CORRECT source's grid
-        # here so the subsequent /type/range + series stream are fast, and
-        # report a single-phase completion so the client's prefetch progress
-        # bar still advances. (Dispatch by weather_source(): using the wrong
-        # module warms the wrong backend — e.g. under NBM it would 404-fetch
-        # NDFD's day-4-7 ds.snow.bin, which NDFD doesn't publish.)
-        if _is_ndfd() and model is not None:
-            try:
-                if weather_source() == "nbm":
-                    from weather_radar.lib import nbm as _grid_src
-                else:
-                    from weather_radar.lib import ndfd as _grid_src
-                _grid_src._load_grid(model)  # download (writer) + parse + cache
-            except Exception:
-                pass
-            yield json.dumps({"phase": "gridpoints", "done": 1, "total": 1}) + "\n"
+        if model is None:
             return
+        # Watched-url fast path: a matching bundle means nothing to load.
+        try:
+            from weather_radar.server.bundle import read_bundle_range
+            rng = read_bundle_range(model, lat, lon, width, height, kind)
+            if rng is not None:
+                yield json.dumps({"phase": "bundle", "range": rng}) + "\n"
+                return
+        except Exception:
+            pass  # fall through to the normal load
 
-        for progress in area.iter_cache():
-            yield json.dumps(progress) + "\n"
+        # The national element grid is downloaded (writer-owned), parsed and
+        # cached here, so the subsequent /type/range + series stream are fast.
+        # Reported as one phase so the client's progress label still advances.
+        try:
+            from weather_radar.lib import nbm
+            nbm._load_grid(model)  # download (writer) + parse + cache
+        except Exception:
+            pass
+        yield json.dumps({"phase": "data", "done": 1, "total": 1}) + "\n"
 
     return StreamingResponse(generate(), media_type="application/x-ndjson")
 
 
-@router.get("/{model}/type/ensemble", response_class=JSONResponse)
-def ensemble(
-    model: str,
-    lat: float,
-    lon: float,
-    time: time_t=None,
-    dt: int=0,
-    width: float=1,
-    height: float=1,
-    kind: str="accumulation",
-):
-    dtime = datetime_from_time(time)
-    coord = MapCoordinate(lat, lon)
-    area = CoordinateArea(coord, width, height)
-    ensemble_class = ENSEMBLE_KINDS().get(kind, AccumulationEnsemble)
-    # Compute from the (NOAA-cached) gridpoint data. The interpolation itself
-    # isn't cached server-side — the browser caches results (apiClient), and
-    # the NOAA source data is kept warm by the writer/hotcache.
-    return ensemble_class(area, model).predict(dtime, dt=dt, verbose=True)
-
-
 # --- Air Quality (NAQFC) ----------------------------------------------------
-# AQI is a separate data path from the NOAA weather layers: a gridded, hourly
-# NAQFC forecast sampled directly (no /points gridpoint resolution, no spline
-# fitting). It still emits the SAME wire shapes the client consumes — a range
+# AQI is a separate data path from the NBM weather layers: a gridded, hourly
+# NAQFC forecast sampled directly. It still emits the SAME wire shapes the client consumes — a range
 # payload and slim {time,uom,coords,vals} frame lines — so it reuses the
 # client's range/fill/scrubber machinery unchanged.
 
@@ -634,13 +493,12 @@ def aqi_range(lat: float, lon: float, width: float = 1, height: float = 1,
 def aqi_stream(lat: float, lon: float, width: float = 1, height: float = 1,
                pollutant: str = "pm25", start: float = None, end: float = None,
                dt: int = 0, times: str = None):
-    """Stream the AQI forecast as NDJSON frames —
-    {"time", "uom":"AQI", "coords":[[lon,lat],...], "vals":[aqi,...]} — one per
-    requested epoch, byte-compatible with the weather series stream so the
-    client's fill reader consumes it unchanged.
+    """Stream the AQI forecast as binary frame records (a grid header, then one
+    record per requested epoch), byte-compatible with the weather series stream
+    so the client's fill reader consumes it unchanged.
 
-    The area's hourly NAQFC series is fit to a per-gridpoint CubicSpline ONCE
-    (fit_area), then evaluated at the requested epochs — so, like the NOAA
+    The area's hourly NAQFC series is fit to a per-point CubicSpline ONCE
+    (fit_area), then evaluated at the requested epochs — so, like the NBM
     layers, ANY `dt` scrubs smoothly (sub-hourly values are spline-interpolated
     between the hourly NAQFC steps). Epochs come from start/end/dt (sequence)
     and/or an explicit `times` batch, exactly like the weather series.
@@ -707,8 +565,7 @@ def aqi_stream(lat: float, lon: float, width: float = 1, height: float = 1,
                 grid_points(fit), new_items, _aqi_token_in_use(pollutant),
                 rng={"min": AQI_MIN, "max": AQI_MAX, "uom": "AQI",
                      "start": _dt.fromtimestamp(fit["start"]).isoformat(),
-                     "end": _dt.fromtimestamp(fit["end"]).isoformat(),
-                     "timeZone": None})
+                     "end": _dt.fromtimestamp(fit["end"]).isoformat()})
         except Exception:
             logger.warning("AQI bundle layer save skipped", exc_info=True)
 
@@ -733,14 +590,11 @@ def ensemble_range(
     range. Fast once the area is cached (call /prefetch first)."""
     coord = MapCoordinate(lat, lon)
     area = CoordinateArea(coord, width, height)
-    ensemble_class = ENSEMBLE_KINDS().get(kind, AccumulationEnsemble)
+    ensemble_class = ensemble_class_for(kind)
     ensemble = ensemble_class(area, model)
     result = ensemble.value_range() or {
         "min": None, "max": None, "uom": None, "start": None, "end": None
     }
-    # Include the center's IANA timezone so the client can display times in
-    # the map location's local zone rather than the browser's.
-    result["timeZone"] = area.time_zone
     # Painted-field extent: the bounding box of the sampled lattice points plus
     # the SAME 5% pad the client's IDW raster applies (see buildField). The
     # client uses this to size the area-outline box correctly from the FIRST
@@ -760,48 +614,27 @@ def _field_extent(ensemble, area):
     MATCH the client IDW raster's padding (buildField). Returns None if no
     points resolve.
 
-    CLAMPED TO THE REQUESTED RECTANGLE (area.bounds): JSON /gridpoints samples
-    snap to NOAA WFO gridpoint CENTERS that can sit OUTSIDE the drawn box, which
-    would inflate/reshape the painted field + area-outline box away from what
-    the user drew. We clamp the extent to the requested lattice rectangle so the
-    box matches the drawn shape. (For NDFD/NBM the points ARE the lattice, so the
-    clamp is a no-op.) The underlying point DATA is unchanged — only the painted
-    extent is clamped."""
+    CLAMPED TO THE REQUESTED LATTICE RECTANGLE (area.bounds) so the extent
+    matches the drawn shape. The points ARE the lattice, so this is normally a
+    no-op; only the painted extent is clamped, never the point data."""
     lons = []
     lats = []
-    if hasattr(ensemble, "iter_points"):
-        for m in ensemble.iter_points():
-            try:
-                _st, _et, center, _f, _u, _x = m.model
-            except Exception:
-                continue
-            lons.append(center.lon)
-            lats.append(center.lat)
-    else:
-        for gp in area.iter_gridpoints():
-            try:
-                _st, _et, center, _f, _u, _x = ensemble[gp].model
-            except Exception:
-                continue
-            lons.append(center.lon)
-            lats.append(center.lat)
+    for m in ensemble.iter_points():
+        try:
+            _st, _et, center, _f, _u, _x = m.model
+        except Exception:
+            continue
+        lons.append(center.lon)
+        lats.append(center.lat)
     if not lons:
         return None
     min_lon, max_lon = min(lons), max(lons)
     min_lat, max_lat = min(lats), max(lats)
-    # Clamp the point-cloud bbox to the REQUESTED rectangle so snapped-outward
-    # gridpoint centers don't reshape the box. Intersect (don't expand): if the
-    # resolved cloud is smaller than the request (sparse coverage) keep the
-    # cloud; if larger (snap overshoot) clip to the request.
-    #
-    # For the JSON `gridpoints` source, clamp to the EXACT drawn rectangle
-    # (`requested_bounds`) rather than the lattice-snapped `bounds`. `bounds`
-    # rounds OUTWARD to lattice lines (up to one ~2.5 km step per side), which
-    # visibly inflated the displayed area box beyond what the user drew. NDFD/
-    # NBM points ARE the lattice, so for them the clamp stays a no-op against
-    # `bounds` (using requested_bounds there could clip a legitimate edge cell).
+    # Clamp the point-cloud bbox to the requested rectangle. Intersect (don't
+    # expand): if the resolved cloud is smaller than the request (sparse
+    # coverage) keep the cloud.
     try:
-        rb = area.requested_bounds if weather_source() == "gridpoints" else area.bounds
+        rb = area.bounds
         min_lon = max(min_lon, rb["w"]); max_lon = min(max_lon, rb["e"])
         min_lat = max(min_lat, rb["s"]); max_lat = min(max_lat, rb["n"])
     except Exception:
@@ -810,49 +643,12 @@ def _field_extent(ensemble, area):
         return None
     # Mirror buildField: pad 5% of span per side, with a small floor when the
     # span is ~0 (single point / degenerate).
-    #
-    # For `gridpoints` we clamped to the EXACT drawn rectangle above, and the
-    # area-outline box is sized from this extent — so we DON'T pad here, or the
-    # displayed box would sit 5% proud of what the user drew. The client's
-    # buildField still pads its raster internally and then INTERSECTS with this
-    # (unpadded) hint, so the IDW raster is unaffected while the box matches the
-    # drawn rectangle. NDFD/NBM keep the pad (box == lattice extent + margin).
-    if weather_source() == "gridpoints":
-        pad_lon = 0.0 if (max_lon - min_lon) else 0.01
-        pad_lat = 0.0 if (max_lat - min_lat) else 0.01
-    else:
-        pad_lon = (max_lon - min_lon) * 0.05 or 0.01
-        pad_lat = (max_lat - min_lat) * 0.05 or 0.01
+    pad_lon = (max_lon - min_lon) * 0.05 or 0.01
+    pad_lat = (max_lat - min_lat) * 0.05 or 0.01
     return {
         "w": min_lon - pad_lon, "e": max_lon + pad_lon,
         "s": min_lat - pad_lat, "n": max_lat + pad_lat,
     }
-
-
-@router.get("/{model}/type/ensemble/stream")
-def ensemble_stream(
-    model: str,
-    lat: float,
-    lon: float,
-    time: time_t=None,
-    dt: int=0,
-    width: float=1,
-    height: float=1,
-    kind: str="accumulation",
-):
-    """Stream the ensemble as newline-delimited JSON (NDJSON): one GeoJSON
-    feature per line, computed from the (NOAA-cached) gridpoint data as each
-    point is produced, so the client can render progressively."""
-    dtime = datetime_from_time(time)
-    coord = MapCoordinate(lat, lon)
-    area = CoordinateArea(coord, width, height)
-    ensemble_class = ENSEMBLE_KINDS().get(kind, AccumulationEnsemble)
-
-    def generate():
-        for feature in ensemble_class(area, model).iter_predict(dtime, verbose=True):
-            yield json.dumps(feature) + "\n"
-
-    return StreamingResponse(generate(), media_type="application/x-ndjson")
 
 
 def _frame_times(start, end, dt, times):
@@ -878,8 +674,9 @@ def ensemble_series_stream(
     height: float = 1,
     kind: str = "accumulation",
 ):
-    """Stream many frames as NDJSON — one line per frame,
-    {"time": <epoch>, "uom", "coords", "vals"}.
+    """Stream many frames as binary records: a grid header (the lattice
+    coordinates and units, sent once), then one frame record per epoch
+    ([epoch][N x int16], see weather_radar.lib.framing).
 
     Two modes, combinable in a single request (see _frame_times):
       * BATCH    : `times=5,15,25,...` — an explicit set of epochs, streamed
@@ -894,20 +691,20 @@ def ensemble_series_stream(
     BUNDLE FAST PATH: a WATCHED url may have a precomputed bundle (the whole
     window at its dt, built in the background), keyed by these exact request
     params. On a pure SEQUENCE request we serve that bundle's frame lines
-    straight from disk — zero gridpoint resolution / fit / per-frame compute —
+    straight from disk — zero fit / per-frame compute —
     then stop. A MISS (no matching bundle / batch request) falls through to
     live compute. (The range/window for a bundled url is delivered by the
     prefetch endpoint, which also matches the bundle, so no header is needed
     here — the frame lines are identical to the live-computed ones.)
 
-    Each live-computed frame is derived from the (NOAA-cached) gridpoint data;
-    results aren't cached server-side (the browser caches them)."""
+    Frames computed live are saved as a new bundle layer afterwards (see
+    bundle.save_request_layer) and cached by the browser."""
     from datetime import datetime
 
     epochs = _frame_times(start, end, dt, times)
     coord = MapCoordinate(lat, lon)
     area = CoordinateArea(coord, width, height)
-    ensemble_class = ENSEMBLE_KINDS().get(kind, AccumulationEnsemble)
+    ensemble_class = ensemble_class_for(kind)
     ensemble = ensemble_class(area, model)
 
     def generate():
@@ -951,70 +748,20 @@ def ensemble_series_stream(
             if not remaining:
                 return  # entire request served from the bundle
 
-        # --- Phase timing (to locate first-frame latency: NOAA warm vs spline
-        # fit vs evaluation). Logged once per request at WARNING so it surfaces
-        # without extra log config. Monotonic clock; negligible overhead. ---
+        # --- Phase timing (to locate first-frame latency: spline fit vs
+        # evaluation). Logged once per request at WARNING when WR_STREAM_TIMING is
+        # set. Monotonic clock; negligible overhead. ---
         t_start = time.perf_counter()
 
-        n_hot = 0
-        n_cold = 0
-        models = []
-
-        if _is_ndfd():
-            # NDFD source: no WFO gridpoint resolution, no /gridpoints warm.
-            # The ensemble fits the whole area's lattice points from the GRIB
-            # grid once (lazily on first access); iterate its wrapped points.
-            # The GRIB download itself is writer-owned inside ndfd.fit_area.
-            t_resolved = t_warmed = time.perf_counter()
-            try:
-                models = list(ensemble.iter_points())
-            except Exception:
-                logger.warning("NDFD fit failed", exc_info=True)
-                return
-            n_cold = len(models)
-            gridpoints = models  # for the timing log's gp count
-            t_fit = time.perf_counter()
-        else:
-            # Resolve gridpoints + fit every spline ONCE for the whole sweep.
-            # Previously each frame called ensemble.predict(), which re-resolved
-            # the gridpoint set AND re-ran ensure() — re-opening/parsing all ~N
-            # gridpoint cache files from disk every frame (N files × M frames I/O).
-            # That per-frame redundancy, not the spline math, dominated the cost.
-            # Here we build the per-gridpoint models once, then each frame is just
-            # spline evaluations against already-fitted models.
-            try:
-                gridpoints = list(area.iter_gridpoints())
-            except Exception:
-                return
-            t_resolved = time.perf_counter()
-            # Warm all gridpoint data in one batched writer job before fitting.
-            try:
-                from weather_radar.lib.cachewriter import ensure as _ensure_cached
-                _ensure_cached([f"/gridpoints/{gp}" for gp in gridpoints])
-            except Exception:
-                pass
-            t_warmed = time.perf_counter()
-            # Fetch (and fit) each gridpoint's model once. ensemble[gp] returns
-            # the process-wide cached model, fitting it on first access. Skip
-            # any that fail to build so one bad cell doesn't abort the sweep.
-            #
-            # Track how many models were already fitted (hot in this worker's
-            # _MODEL_CACHE) vs. fit cold right now — the key signal for whether
-            # keeping splines hot would help. A model is "hot" if its `model`
-            # cached_property is already populated and not expired.
-            for gp in gridpoints:
-                try:
-                    m = ensemble[gp]
-                    was_hot = ("model" in m.__dict__) and (not m.is_expired)
-                    m.model  # force the spline fit now (cached_property)
-                    if was_hot:
-                        n_hot += 1
-                    else:
-                        n_cold += 1
-                    models.append(m)
-                except Exception:
-                    continue
-            t_fit = time.perf_counter()
+        # The ensemble fits the whole area's lattice points from the GRIB grid
+        # once (lazily on first access); iterate its wrapped points. The GRIB
+        # download itself is writer-owned inside nbm.fit_area.
+        try:
+            models = list(ensemble.iter_points())
+        except Exception:
+            logger.warning("NBM fit failed", exc_info=True)
+            return
+        t_fit = time.perf_counter()
         if not models:
             return
 
@@ -1022,11 +769,7 @@ def ensemble_series_stream(
         # frames). Wire coords are [lon, lat] (the client's normalizeFrame reads
         # coords[0]=lon, coords[1]=lat; MapLibre's image-source corners need a
         # valid latitude). `center` is an honest MapCoordinate (.lat = true
-        # latitude) for BOTH sources now, so [center.lon, center.lat] is correct.
-        # (Earlier this emitted [center.lat, center.lon], which relied on a
-        # swapped-axis center in the JSON path and was simply wrong for NDFD —
-        # it fed MapLibre an out-of-range latitude on heatmap layers, throwing
-        # "Invalid LngLat" and aborting the frame render.)
+        # latitude), so [center.lon, center.lat] is correct.
         coords = []   # [[lon, lat], ...] parallel to `models` (the FIXED grid)
         uom = ""
         kept = []
@@ -1061,22 +804,14 @@ def ensemble_series_stream(
         t_eval_start = time.perf_counter()
         t_first_frame = None
         frames_emitted = 0
-        # Fast per-point evaluator: NDFD point models expose predict_epoch()
-        # (absolute-epoch spline eval, no per-call datetime/closure allocation);
-        # JSON gridpoint models use the datetime predict(). Resolve the mode
-        # ONCE (all models in a sweep are the same kind) so the hot loop below
-        # doesn't branch per (point × frame).
-        use_epoch = bool(models) and hasattr(models[0], "predict_epoch")
         # ALL points of a frame in one numpy pass (None when the models can't be
-        # evaluated that way, e.g. the JSON source — they use the loop below).
-        evaluate = None
-        if use_epoch:
-            import numpy as np
-            from weather_radar.lib.models.ndfd_model import frame_evaluator
-            evaluate = frame_evaluator(models)
+        # evaluated that way — they then use the per-point loop below).
+        import numpy as np
+        from weather_radar.lib.models.nbm_model import frame_evaluator
+        evaluate = frame_evaluator(models)
         # The exact bytes streamed are kept so they can be saved as a bundle
         # layer afterwards. The version token describes the data the models were
-        # just fit from (None for the JSON source -> nothing is saved).
+        # just fit from.
         new_items = []
         try:
             from weather_radar.server.bundle import _source_token
@@ -1084,7 +819,6 @@ def ensemble_series_stream(
         except Exception:
             layer_token = None
         for epoch in remaining:
-            t = None if use_epoch else datetime.fromtimestamp(epoch)
             if evaluate is not None:
                 vals = evaluate(epoch)
                 any_val = not bool(np.isnan(vals).all())
@@ -1093,7 +827,7 @@ def ensemble_series_stream(
                 any_val = False
                 for m in models:
                     try:
-                        y = m.predict_epoch(epoch) if use_epoch else m.predict(t, verbose=False)
+                        y = m.predict_epoch(epoch)
                     except BoundsError:
                         vals.append(None)   # out of horizon this frame -> sentinel
                         continue
@@ -1119,26 +853,19 @@ def ensemble_series_stream(
                 logger.warning("bundle layer save skipped", exc_info=True)
 
         # --- One structured timing line per request. Durations in ms. ---
-        #   resolve     : area.iter_gridpoints()
-        #   warm        : _ensure_cached (NOAA gridpoint data onto disk)
-        #   fit         : build/fit per-gridpoint splines (cold) or reuse (hot)
-        #   to_first    : fit end -> first frame emitted (eval of frame 1)
-        #   total       : whole generate() span
-        #   models      : hot (reused from _MODEL_CACHE) / cold (fit now)
-        # If `fit` is large and `cold` dominates, keeping splines hot would cut
-        # first-frame latency; if `warm` dominates, it's NOAA I/O instead.
+        #   fit      : build/fit the per-point splines (cold) or reuse them (hot)
+        #   to_first : fit end -> first frame emitted
+        #   total    : whole generate() span
         t_end = time.perf_counter()
         if _TIMING:
             ms = lambda a, b: round((b - a) * 1000, 1)
             logger.warning(
-                "series_stream timing model=%s kind=%s gp=%d frames=%d "
-                "resolve=%sms warm=%sms fit=%sms to_first=%sms total=%sms "
-                "models_hot=%d models_cold=%d",
-                model, kind, len(gridpoints), frames_emitted,
-                ms(t_start, t_resolved), ms(t_resolved, t_warmed), ms(t_warmed, t_fit),
+                "series_stream timing model=%s kind=%s points=%d frames=%d "
+                "fit=%sms to_first=%sms total=%sms",
+                model, kind, len(models), frames_emitted,
+                ms(t_start, t_fit),
                 ms(t_fit, t_first_frame) if t_first_frame else None,
                 ms(t_start, t_end),
-                n_hot, n_cold,
             )
 
     return StreamingResponse(_gzip_stream(generate()),

@@ -138,7 +138,6 @@ class TestSeriesStream:
             def __init__(self, area, model): pass
             def iter_points(self): return [_Point(0, events), _Point(1, events)]
         monkeypatch.setattr(m, "ENSEMBLE_KINDS", lambda: {"observation": Ens})
-        monkeypatch.setattr(m, "_is_ndfd", lambda: True)
 
         back, start, end = _request_order()
         resp = m.ensemble_series_stream("temperature", LAT, LON, start, end, HALF,

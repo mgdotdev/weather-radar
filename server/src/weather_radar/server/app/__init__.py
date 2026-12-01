@@ -63,17 +63,17 @@ DARK_MODE = """
 # ---------------------------------------------------------------------------
 # Model registry
 #
-# The map can render any numeric NOAA gridpoint layer as a contour field. Two
-# pieces drive this:
+# The map can render any numeric NBM layer as a heatmap wash. Two pieces drive
+# this:
 #   MODEL_CATALOG  - every supported layer: dropdown key -> (kind, label,
 #                    attribute). `kind` selects the ensemble ("observation" for
 #                    instantaneous/per-interval values, "accumulation" for
-#                    cumulative storm totals). `attribute` is the NOAA gridpoint
-#                    attribute to read, usually equal to the key but distinct
-#                    where one attribute is offered under several keys (the
-#                    precip/snow/ice totals also appear as per-interval rates).
-#                    Non-numeric NOAA layers ("weather", "hazards") are
-#                    intentionally excluded since they can't be contoured.
+#                    cumulative storm totals). `attribute` is the NBM attribute
+#                    to read, usually equal to the key but distinct where one
+#                    attribute is offered under several keys (the precip/snow
+#                    totals also appear as per-interval rates).
+#                    Non-numeric layers ("weather", "hazards") are intentionally
+#                    excluded since they can't be drawn as a field.
 #   _CUSTOM_STYLE  - optional per-model styling (color_ramp, seed contour_step)
 #                    for the headline models; anything not listed falls back to
 #                    a neutral sequential ramp.
@@ -151,65 +151,54 @@ _RAMP_AQI = [
     1.0,            "rgb(126, 0, 35)",
 ]
 
-# (kind, label) for every contourable NOAA gridpoint layer we support, keyed
-# by the kebab-case name used in URLs. Cumulative layers use "accumulation".
+# (kind, label) for every layer we serve, keyed by the kebab-case name used in
+# URLs. Cumulative layers use "accumulation".
 #
-# This is a CURATED subset of NOAA's gridpoint layers, chosen because they are
-# continuous scalar fields that contour well and are broadly available.
+# Every weather layer here must be one the NBM source can serve (see
+# lib/nbm.ELEMENTS; a test enforces it), so nothing in the dropdown is ever empty.
+# Chosen because they are continuous scalar fields that render well as a wash.
 # Intentionally excluded:
-#   * direction fields (wind/wave/swell direction) — 0..360° wraps around, so
-#     contouring produces garbage bands across the 359->0 seam;
-#   * wave/swell layers — coastal-only, absent inland (empty map);
-#   * dimensionless / categorical indices and the potentialOf* family — niche,
-#     often sparse, and poor as continuous contours.
+#   * wind direction — 0..360° wraps around, so contouring produces garbage
+#     bands across the 359->0 seam.
 _ACCUMULATION = "accumulation"
 _OBSERVATION = "observation"
-_AQI = "aqi"  # NAQFC gridded air-quality forecast; a separate (non-NOAA) data
-              # path sampled directly from GRIB2 (see lib/aqi.py + /aqi endpoints).
+_AQI = "aqi"  # NAQFC gridded air-quality forecast; a separate data path sampled
+              # directly from GRIB2 (see lib/aqi.py + /aqi endpoints).
 
 # Each entry is (kind, label, attribute):
 #   kind      - which ensemble fetches the data ("observation" for
 #               instantaneous/per-interval values, "accumulation" for a
 #               cumulative running total).
 #   label     - friendly name shown in the in-legend model selector.
-#   attribute - the kebab-case NOAA gridpoint attribute to read. This is
-#               USUALLY the same as the catalog key, but is kept separate so a
-#               single NOAA attribute can be exposed under multiple dropdown
-#               keys with different kinds — e.g. the precipitation/snow/ice
-#               amounts are offered BOTH as a cumulative "accumulation" total
-#               and as a per-interval "observation" rate, both reading the same
-#               underlying NOAA attribute.
+#   attribute - the kebab-case NBM attribute to read. This is USUALLY the same
+#               as the catalog key, but is kept separate so a single attribute
+#               can be exposed under multiple dropdown keys with different kinds
+#               — e.g. the precipitation/snow amounts are offered BOTH as a
+#               cumulative "accumulation" total and as a per-interval
+#               "observation" rate, both reading the same underlying attribute.
 MODEL_CATALOG = {
     # Temperature family
     "temperature": (_OBSERVATION, "Temperature", "temperature"),
     "dewpoint": (_OBSERVATION, "Dewpoint", "dewpoint"),
     "apparent-temperature": (_OBSERVATION, "Apparent Temperature", "apparent-temperature"),
-    "max-temperature": (_OBSERVATION, "High Temperature", "max-temperature"),
-    "min-temperature": (_OBSERVATION, "Low Temperature", "min-temperature"),
-    "heat-index": (_OBSERVATION, "Heat Index", "heat-index"),
-    "wind-chill": (_OBSERVATION, "Wind Chill", "wind-chill"),
     # Moisture / precipitation (cumulative totals)
     "relative-humidity": (_OBSERVATION, "Relative Humidity", "relative-humidity"),
-    "probability-of-precipitation": (_OBSERVATION, "Probability of Precipitation", "probability-of-precipitation"),
     "quantitative-precipitation": (_ACCUMULATION, "Precipitation (total)", "quantitative-precipitation"),
     "snowfall-amount": (_ACCUMULATION, "Snowfall (total)", "snowfall-amount"),
-    "ice-accumulation": (_ACCUMULATION, "Ice Accumulation (total)", "ice-accumulation"),
-    # Moisture / precipitation (per-interval rate) — same NOAA attributes as
+    # Moisture / precipitation (per-interval rate) — same attributes as
     # the totals above, but rendered as the raw per-interval amount instead of
     # a running sum.
     "precipitation-rate": (_OBSERVATION, "Precipitation (per interval)", "quantitative-precipitation"),
     "snowfall-rate": (_OBSERVATION, "Snowfall (per interval)", "snowfall-amount"),
-    "ice-accumulation-rate": (_OBSERVATION, "Ice Accumulation (per interval)", "ice-accumulation"),
     # Wind / sky
     "wind-speed": (_OBSERVATION, "Wind Speed", "wind-speed"),
     "wind-gust": (_OBSERVATION, "Wind Gust", "wind-gust"),
     "sky-cover": (_OBSERVATION, "Sky Cover", "sky-cover"),
     # Other continuous fields
-    "pressure": (_OBSERVATION, "Pressure", "pressure"),
     "visibility": (_OBSERVATION, "Visibility", "visibility"),
     # Air quality (NAQFC gridded hourly forecast). `attribute` is the pollutant
     # key passed to the /aqi endpoints (pm25 | ozone). kind=_AQI routes the
-    # client to the AQI data path instead of the NOAA ensemble path.
+    # client to the AQI data path instead of the NBM ensemble path.
     "air-quality-pm25": (_AQI, "Air Quality (PM2.5)", "pm25"),
     "air-quality-ozone": (_AQI, "Air Quality (Ozone)", "ozone"),
     # NowCast variants: the EPA-weighted trailing-hour average consumer apps
@@ -233,27 +222,21 @@ _RENDER_HEATMAP = "heatmap"
 # alpha, client-side). DENSE/continuous fields (temperature, humidity, sky,
 # AQI) cover essentially the WHOLE area, so at full alpha they completely
 # occlude the basemap — they read better as a lighter wash you can see the map
-# through. SPARSE fields (snow/precip/ice amounts + rates) are mostly empty with
+# through. SPARSE fields (snow/precip amounts + rates) are mostly empty with
 # isolated features, so they stay fully opaque where present. Omitted => 1.0.
 _OPACITY_DENSE = 0.6
 _CUSTOM_STYLE = {
     "temperature": {"contour_step": 1.0, "color_ramp": _RAMP_DIVERGING_TEMP, "opacity": _OPACITY_DENSE},
     "apparent-temperature": {"contour_step": 1.0, "color_ramp": _RAMP_DIVERGING_TEMP, "opacity": _OPACITY_DENSE},
-    "max-temperature": {"contour_step": 1.0, "color_ramp": _RAMP_DIVERGING_TEMP, "opacity": _OPACITY_DENSE},
-    "min-temperature": {"contour_step": 1.0, "color_ramp": _RAMP_DIVERGING_TEMP, "opacity": _OPACITY_DENSE},
-    "heat-index": {"contour_step": 1.0, "color_ramp": _RAMP_DIVERGING_TEMP, "opacity": _OPACITY_DENSE},
-    "wind-chill": {"contour_step": 1.0, "color_ramp": _RAMP_DIVERGING_TEMP, "opacity": _OPACITY_DENSE},
     "dewpoint": {"contour_step": 1.0, "color_ramp": _RAMP_DIVERGING_TEMP, "opacity": _OPACITY_DENSE},
     "snowfall-amount": {"contour_step": 2.0, "color_ramp": _RAMP_BLUES},
     "quantitative-precipitation": {"contour_step": 0.5, "color_ramp": _RAMP_TEAL},
-    "ice-accumulation": {"contour_step": 0.25, "color_ramp": _RAMP_BLUES},
     # Per-interval rate variants reuse their total counterpart's ramp but
     # render as an intensity heatmap (radar-style wash) instead of isobands. A
     # smaller seed step suits the per-interval amounts (a single interval is
     # only a fraction of the storm total); auto-scaling refines it anyway.
     "precipitation-rate": {"contour_step": 0.1, "color_ramp": _RAMP_TEAL, "render": _RENDER_HEATMAP},
     "snowfall-rate": {"contour_step": 0.5, "color_ramp": _RAMP_BLUES, "render": _RENDER_HEATMAP},
-    "ice-accumulation-rate": {"contour_step": 0.1, "color_ramp": _RAMP_BLUES, "render": _RENDER_HEATMAP},
     # Sky cover (0-100% cloud): a grey heatmap wash whose opacity scales with
     # cover reads like cloud shadow over the basemap, rather than contour bands
     # that imply hard cloud edges. Seed step of 10% ~= one okta; auto-scaling
@@ -326,9 +309,7 @@ def map(model: str, width: float = _DEFAULT_WIDTH, height: float = _DEFAULT_HEIG
         lat: float = _DEFAULT_LAT, lon: float = _DEFAULT_LON, dt: int = _DEFAULT_DT,
         kind: str = None, step: float = None, speed: float = 1.0, render: str = None):
     # Model names are kebab-case end-to-end (URL, GeoJSON property key, API
-    # params). The data layer converts to the camelCase NOAA attribute only
-    # when reading the gridpoint (see models.utils.to_camel_case), so nothing
-    # here needs to convert.
+    # params), so nothing here needs to convert.
     cfg = _model_config(model, kind=kind, step=step, render=render)
     # Playback speed multiplier: higher = faster animation (shorter interval
     # between frames). Clamped to a sensible range. Max matches the client's
@@ -530,14 +511,14 @@ def graph_preview():
     boot = {
         "catalog": catalog,
         "defaultCurve": {"kind": "observation", "attribute": "temperature"},
-        "defaults": {"lat": _DEFAULT_LAT, "lon": _DEFAULT_LON, "dt": _GRAPH_DEFAULT_DT, "counts": -1},
+        "defaults": {"lat": _DEFAULT_LAT, "lon": _DEFAULT_LON, "dt": _GRAPH_DEFAULT_DT},
         "dts": [{"value": v, "label": label} for v, label in _GRAPH_DT_PRESETS],
     }
     return _render_preview(GRAPH_PREVIEW_HTML, boot)
 
 
 @router.get("/graph/", response_class=HTMLResponse)
-def graph(models: str, lat: float, lon: float, dark_mode: bool = True, dt: int = 450, counts: int = -1, ha: bool = False):
+def graph(models: str, lat: float, lon: float, dark_mode: bool = True, dt: int = 450, ha: bool = False):
     with open(GRAPH_HTML) as f:
         template = Template(f.read())
     html = template.render({
@@ -545,7 +526,6 @@ def graph(models: str, lat: float, lon: float, dark_mode: bool = True, dt: int =
         "starting_latitude": lat,
         "weather_models": models,
         "dt": dt,
-        "counts": counts,
         "dark_mode": DARK_MODE if dark_mode else "",
         "is_ha": "true" if ha else "false"
     })

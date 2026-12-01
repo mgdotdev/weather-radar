@@ -6,7 +6,7 @@
 # (see README / docs), then set `image:` below to the tag you pushed. The
 # default points at GitHub Container Registry for this repo.
 #
-# Persistence: the single `/data` volume holds the NOAA cache, downloaded GRIB
+# Persistence: the single `/data` volume holds the caches, downloaded GRIB
 # files, the cache-writer lock, the server log, AND the minted access tokens
 # (weather-radar-tokens.json). Back it with a host path/dataset so tokens and
 # the warm cache survive restarts. The image runs as the unprivileged
@@ -48,13 +48,9 @@ services:
       # WR_ADMIN_PASSWORD: "${WR_ADMIN_PASSWORD:-}"   # plaintext fallback (less safe)
       # WR_ADMIN_SESSION_TTL: "43200"                 # admin session seconds (12h default)
 
-      # --- Weather data source ---------------------------------------------
-      # gridpoints (default, api.weather.gov JSON) | ndfd | nbm (GRIB2).
-      WR_WEATHER_SOURCE: "${WR_WEATHER_SOURCE:-nbm}"
-
       # --- NOAA contact (User-Agent) ---------------------------------------
-      # api.weather.gov REQUIRES a User-Agent and asks it include a contact
-      # email so NWS can reach you. Sent as "weather-radar (your@email)". The
+      # NOAA asks that the User-Agent identify the client and include a contact
+      # email so they can reach you. Sent as "weather-radar (your@email)". The
       # same email also identifies the app to Nominatim (address search).
       WR_CONTACT_EMAIL: "${WR_CONTACT_EMAIL:-}"
       # WR_APP_NAME: "weather-radar"           # app id in the UA
@@ -65,15 +61,10 @@ services:
       LOG_LEVEL: "${LOG_LEVEL:-WARNING}"
 
       # --- Optional tuning (uncomment to override image defaults) ----------
-      # NOAA_MAX_CONCURRENCY: "48"      # max simultaneous NOAA fetches (writer)
-      # WR_POLYGON_INDEX: "1"           # 0 disables the cached-polygon /points shortcut
       # GEOCODE_MIN_INTERVAL: "1.0"     # Nominatim upstream rate cap (sec/request)
       # GEOCODE_MAX_WAIT: "3.0"         # max wait for a geocode slot before 503
-      # WR_NDFD_UPSAMPLE: "1"           # k>1 densifies the NDFD lattice kxk
       # WR_AQI_UPSAMPLE: "1"
       # WR_NBM_UPSAMPLE: "1"
-      # NDFD_SECTOR: "conus"
-      # NDFD_TTL_SECONDS: "3600"
       # NBM_REGION: "co"
       # NBM_TTL_SECONDS: "3600"
 

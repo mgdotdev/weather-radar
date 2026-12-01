@@ -1,28 +1,23 @@
-"""NBM (National Blend of Models) GRIB2 weather source.
+"""NBM (National Blend of Models) GRIB2 weather source — the app's weather data.
 
-A THIRD drop-in weather source alongside NDFD (lib/ndfd.py) and the
-api.weather.gov JSON (/gridpoints). Selected by WR_WEATHER_SOURCE=nbm. Like
-NDFD it produces the SAME fitted artifacts (per-lattice-point CubicSpline over
-time + the (start,end,center,f,units,expiry) tuple) so the endpoints, bundle
-builder, and client consume it UNCHANGED (see models.nbm_model).
+For an area it produces fitted artifacts: a per-lattice-point CubicSpline over
+time plus the (start,end,center,f,units,expiry) tuple, so the endpoints, bundle
+builder, and client consume it through one small contract (see models.nbm_model).
 
-WHY NBM (vs NDFD):
-  * NDFD's public GRIB does NOT publish extended-range (day 4-7) snowfall/qpf
-    — those elements 404 for VP.004-007, capping snow at ~3 days. NBM carries
-    ASNOW/APCP out to ~f264 (11 days).
+WHY NBM:
   * NBM is NOAA's operational statistical blend (~30 models) on a national
     ~2.5km CONUS grid — the authoritative gridded forecast.
+  * It carries snowfall/precipitation (ASNOW/APCP) out to ~f264 (11 days).
 
-DISTRIBUTION — the opposite layout of NDFD:
-  * NDFD: one file PER ELEMENT holding ALL hours -> one download per element.
-  * NBM : one file PER FORECAST HOUR holding ALL elements. So "one element
-    across time" means touching MANY hourly files. We avoid downloading the
-    ~100MB master per hour by using the published `.idx` sidecar + an HTTP
+DISTRIBUTION:
+  * NBM publishes one file PER FORECAST HOUR holding ALL elements. So "one
+    element across time" means touching MANY hourly files. We avoid downloading
+    the ~100MB master per hour by using the published `.idx` sidecar + an HTTP
     Range request to pull ONLY the one element's GRIB record (~0.5MB). Fetched
-    once nationally and cached/shared across all areas/clients, exactly like
-    the NDFD/NAQFC caches.
+    once nationally and cached/shared across all areas/clients, like the NAQFC
+    cache.
 
-PIPELINE (mirrors lib/ndfd.py):
+PIPELINE:
   1. Resolve the latest available cycle (12/06/00/18 UTC) on the AWS public
      bucket. For each forecast hour in FORECAST_HOURS, fetch that hour's `.idx`,
      locate the DETERMINISTIC record for the element (empty trailing field — no
@@ -35,10 +30,10 @@ PIPELINE (mirrors lib/ndfd.py):
   3. For an area, nearest-sample every lattice point across all fetched hours,
      fit a per-point CubicSpline over (epoch -> value), convert native GRIB
      units to display units. Accumulation elements (ASNOW/APCP) are per-interval
-     like NDFD -> the accumulate=True path integrates a cumulative monotone total.
+     amounts -> the accumulate=True path integrates a cumulative monotone total.
 
 FRESHNESS: NBM runs hourly; AWS objects carry no usable Expires for our stat
-check, so (like NDFD) we use a TTL from file mtime.
+check, so we use a TTL from file mtime.
 """
 
 import os
@@ -148,7 +143,7 @@ FORECAST_HOURS = _instant_hours()
 
 # GRIB fill / no-data sentinel handling: NBM uses a bitmap; eccodes returns the
 # GRIB missingValue (often 9999) for masked cells. Treat very large values as
-# fill (same guard magnitude as NDFD).
+# fill.
 _FILL = 9999.0
 
 
@@ -564,7 +559,7 @@ def _ensure_record(day, cc, fhour, var, level, want_interval=None):
     url = _file_url(day, cc, fhour)
 
     # Preferred: the single cache-writer process owns the write (atomic, no
-    # cross-worker races), consistent with the AQI/NDFD/gridpoints paths. NBM
+    # cross-worker races), consistent with the AQI path. NBM
     # uses age-based TTL freshness (S3 Expires isn't used), so stamp_expires=
     # False keeps mtime at write time; force=True because our _is_fresh above
     # already gated the refetch. The record is fetched via the HTTP byte range.
@@ -826,7 +821,7 @@ def cycle_token(attribute):
 
 def grid_mtime(attribute):
     """Newest on-disk mtime of the records backing `attribute`, or 0.0 — the
-    freshness signal for NBM bundles (analog of ndfd.grid_mtime)."""
+    freshness signal for NBM bundles."""
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return 0.0
@@ -852,7 +847,7 @@ def grid_mtime(attribute):
 
 def _fit_column(raw, epochs, start_epoch, convert, accumulate):
     """Per-point temporal fit — delegates to the SHARED interp.fit_column so
-    NBM/NDFD/AQI fitting semantics stay identical (see lib.interp)."""
+    NBM/AQI fitting semantics stay identical (see lib.interp)."""
     from . import interp
     return interp.fit_column(raw, epochs, start_epoch, convert, accumulate,
                              fill=_FILL)
@@ -887,7 +882,7 @@ _NO_OVERLAP = object()
 
 def fit_area(area, attribute, accumulate=False):
     """Resolve an area's NBM field into per-cell splines over the forecast
-    series (epoch -> display value). Same return shape as ndfd.fit_area:
+    series (epoch -> display value). Returns:
     {start, end, points:[MapCoordinate], splines:[...], units, nonneg} or None.
     Points with < 2 valid samples are dropped.
 
@@ -979,7 +974,7 @@ _DENSE_KNOT_CAP = 200
 
 def fit_area_dense(area, attribute, accumulate=False, upsample=None):
     """Spatially densified fit (shared lib.interp two-stage), identical in
-    spirit to ndfd.fit_area_dense. Pass-through to fit_area at upsample<=1."""
+    spirit to the NAQFC dense fit. Pass-through to fit_area at upsample<=1."""
     import numpy as np
     from scipy.interpolate import CubicSpline, PchipInterpolator
     from .area import MapCoordinate

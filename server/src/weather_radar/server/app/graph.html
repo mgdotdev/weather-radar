@@ -2,6 +2,25 @@
 <head>
 	<script src='https://cdn.plot.ly/plotly-2.35.2.min.js'></script>
   {{dark_mode}}
+  <style>
+    /* Plotly's toolbar sits at the bottom center instead of the top-right corner, which
+       stays free (the map's pop-up window puts its close button there). The full-size
+       layout reserves a band under the axis labels for it (see `layout` below). */
+    body .modebar-container { top: auto !important; bottom: 6px; left: 0; right: 0; width: 100%; pointer-events: none; }
+    body .modebar { top: auto !important; right: auto !important; bottom: 0; left: 50%;
+      transform: translateX(-50%); pointer-events: auto;
+      /* one row: positioned at left:50% it would otherwise only get half the window to size
+         itself in, and wrap its buttons onto a second row in a narrow one */
+      width: max-content; max-width: 100%; white-space: nowrap; }
+    /* The toolbar's button tooltips open DOWNWARD by default, which from the bottom edge
+       would run off the page and make it scroll (scrollbars flickering as you hover).
+       Open them upward instead: the box above the button, its arrow pointing down. */
+    body .modebar-btn[data-title]:after { top: auto !important; bottom: 37px; }
+    body .modebar-btn[data-title]:before { top: auto !important; bottom: 25px;
+      border-bottom-color: transparent !important; border-top-color: #69738a !important; }
+    /* The graph fills the window exactly; nothing on this page should ever scroll. */
+    html, body { overflow: hidden; }
+  </style>
 </head>
 
 <body style="height: 100vh; width: 100vw; margin: 0px; padding: 0px;">
@@ -97,6 +116,21 @@
       set("titleY", y, (n) => Number.isFinite(n));
       set("titleSize", size, (n) => Number.isFinite(n) && Math.abs(n - SIZE_DEFAULT) > 0.01);
       history.replaceState(null, "", u.toString());
+      // The title's size and position are settings for EVERY graph, so the map that opened this
+      // one (its parent window when shown in the pop-up, its opener in a new tab) records them as
+      // `graph.titleSize` / `graph.titleX` / `graph.titleY` in ITS URL, which is the one a
+      // Home Assistant card uses. null = the setting is back to its default.
+      const report = {};
+      for (const k of ["titleX", "titleY", "titleSize"]) {
+        if ((k === "titleX" ? x : k === "titleY" ? y : size) !== undefined) report[k] = u.searchParams.get(k);
+      }
+      if (Object.keys(report).length) {
+        const host = window.parent !== window ? window.parent : window.opener;
+        try { if (host) host.postMessage({ type: "wr-graph-settings", settings: report }, window.location.origin); } catch (_) {}
+      }
+      // Every change to the title (a resize, a move, an edit) ends here: tell the plot, which
+      // keeps its top margin clear of the title pill.
+      window.dispatchEvent(new Event("wr-title-layout"));
     }
 
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(v, hi)); }
@@ -256,6 +290,43 @@
 
   let layout = {}
   let is_ha = {{is_ha}}
+
+  // Sizes scale with the window. Text and margins used to be fixed (24px type, 80/80/100/120
+  // margins; 12px type and a 70px top margin when compact), which left a 375x375 window
+  // 215x155px of data and a 320x240 one 160x20. The type size follows the SMALLER side of the
+  // window (a big window keeps its 24px, a small one shrinks gradually) and the margins follow
+  // the type size; the toolbar's band under the labels is a constant 34px, its icons don't scale.
+  function fit(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
+  function sizing(w, h) {
+    const side = Math.min(w, h)
+    const f = is_ha ? fit(Math.round(side / 22), 9, 12) : fit(Math.round(side / 28), 9, 24)
+    return {
+      f,
+      l: Math.round(f * 3 + 8),                                   // y tick labels ("70", "-12.5")
+      r: Math.round(f * 1.6 + 6),                                 // the last x label overhangs the plot's right edge
+      t: topMargin(w, h, is_ha ? fit(Math.round(side / 4), 34, 70) : fit(Math.round(side / 9), 34, 70)),
+      // two lines of x labels + a band for the toolbar. In a very short window (a small dashboard
+      // card, under 200px) the band would cost a fifth of the height, so the toolbar just
+      // overlays the labels while you hover it instead.
+      b: Math.round(f * 2.6 + 12 + (side >= 200 ? 34 : 0)),
+    }
+  }
+  // The title pill sits over the top-left of the plot; keep the plot's top (and its highest y
+  // label) below it. Only when the pill is up there: a title the user dragged elsewhere is
+  // not in the way. Never more than a third of the window.
+  function topMargin(w, h, base) {
+    const pill = document.getElementById("pageTitle")
+    if (!pill) return base
+    const r = pill.getBoundingClientRect()
+    return r.top < 60 ? Math.max(base, Math.min(Math.round(r.bottom + 8), Math.round(h / 3))) : base
+  }
+  function applySizing() {
+    const z = sizing(window.innerWidth, window.innerHeight)
+    layout.font = Object.assign({}, layout.font, { size: z.f })
+    layout.margin = { l: z.l, r: z.r, t: z.t, b: z.b }
+    return z
+  }
+
   if (is_ha) {
     Object.assign(
       layout,
@@ -270,12 +341,6 @@
           xanchor: "left",
           yanchor: "top",
         },
-        font: {
-          size: 12
-        },
-        margin: {
-          t: 70
-        }
       }
     )
   }
@@ -287,12 +352,25 @@
         legend: {
           xanchor: "right",
         },
-        font: {
-          size: 24
-        }
       }
     )
   }
+  layout.xaxis = Object.assign({}, layout.xaxis, { tickangle: 0 })     // never rotate the date labels (they would be clipped)
+  applySizing()
+
+  // Re-fit when the window changes size (a rotated tablet, a dashboard card reflowing, the
+  // map's pop-up window opening): `responsive` resizes the plot but not its type or margins.
+  let sizingTimer = null
+  function refit() {
+    clearTimeout(sizingTimer)
+    sizingTimer = setTimeout(function () {
+      if (!document.getElementById('graph').data) return          // not drawn yet
+      const z = applySizing()
+      Plotly.relayout('graph', { 'font.size': z.f, 'margin.l': z.l, 'margin.r': z.r, 'margin.t': z.t, 'margin.b': z.b })
+    }, 120)
+  }
+  window.addEventListener("resize", refit)
+  window.addEventListener("wr-title-layout", refit)               // the title was resized, edited or moved
 
   let data = []
 
@@ -300,9 +378,58 @@
   // reflowing, a rotated tablet). Without it the plot keeps its load-time size.
   Plotly.newPlot('graph', data, layout, { responsive: true });
 
+  // The date axis names the weekday ("Wednesday, Dec 2"). A format with a newline keeps Plotly's
+  // own behaviour of printing the date line only on the first tick and where the day changes,
+  // so a "12:00" tick between two midnights stays a bare time. How much of the date fits depends
+  // on how the axis is zoomed and how much room it has, so the format is chosen from the axis as
+  // it is actually drawn and re-chosen whenever it is redrawn (zoom, pan, resize, new data):
+  //  * ticks closer than a day: a time, then the date on the first tick and on each new day;
+  //    ticks a day or more apart: just the date (a time on every one would only repeat itself);
+  //  * the weekday in full ("Wednesday, Dec 2") if every label clears its neighbours, else
+  //    abbreviated ("Wed Dec 2"), else stacked ("Wed" over "Dec 2"). Text widths and tick
+  //    positions are MEASURED, because when labels collide Plotly rotates every one of them.
+  function fitDateAxis() {
+    const gd = document.getElementById('graph')
+    const ax = gd._fullLayout && gd._fullLayout.xaxis
+    if (!ax || ax.type !== 'date' || !ax._vals || !ax._length) return
+    const f = gd._fullLayout.font.size
+    const ctx = fitDateAxis.ctx || (fitDateAxis.ctx = document.createElement('canvas').getContext('2d'))
+    ctx.font = f + 'px ' + (gd._fullLayout.font.family || 'sans-serif')
+    const w = (t) => ctx.measureText(t).width
+    const ticks = ax._vals.map((v) => ({ x: v.x, px: ax.l2p(v.x) }))
+      .filter((t) => t.px >= -1 && t.px <= ax._length + 1).sort((p, q) => p.px - q.px)
+    if (!ticks.length) return
+    const subDay = typeof ax.dtick === 'number' && ax.dtick < 86400000
+    const day = (x) => Math.floor(x / 86400000)           // (a date axis' internal value is local wall time)
+    const timeW = w('00:00')
+    // Widest possible text of each style (the longest weekday and month names).
+    const tiers = subDay ? [
+      { fmt: '%H:%M\n%A, %b %-d', date: w('Wednesday, Sep 28') },
+      { fmt: '%H:%M\n%a %b %-d', date: w('Wed Sep 28') },
+      { fmt: '%H:%M\n%a %-d', date: w('Wed 28') },
+    ] : [
+      { fmt: '%A, %b %-d', date: w('Wednesday, Sep 28') },
+      { fmt: '%a %b %-d', date: w('Wed Sep 28') },
+      { fmt: '%a\n%b %-d', date: Math.max(w('Wed'), w('Sep 28')) },
+    ]
+    const pad = f * 0.6
+    const fits = (tier) => {
+      const widths = ticks.map((t, i) => {
+        const dated = !subDay || i === 0 || day(t.x) !== day(ticks[i - 1].x)
+        return dated ? Math.max(tier.date, subDay ? timeW : 0) : timeW
+      })
+      for (let i = 1; i < ticks.length; i++) {
+        if ((widths[i - 1] + widths[i]) / 2 + pad > ticks[i].px - ticks[i - 1].px) return false
+      }
+      return true
+    }
+    const fmt = (tiers.find(fits) || tiers[tiers.length - 1]).fmt
+    if (ax.tickformat !== fmt) Plotly.relayout(gd, { 'xaxis.tickformat': fmt })    // (a second pass finds nothing to change)
+  }
+  document.getElementById('graph').on('plotly_afterplot', fitDateAxis)
+
   document.addEventListener("DOMContentLoaded", async function() {
     let dt = {{dt}}
-    let counts = {{counts}}
     let lat = {{starting_latitude}}
     let lon = {{starting_longitude}}
     let models = {{weather_models}}
@@ -312,7 +439,7 @@
       let params = models[model]
       for (let param of params) {
         let url = `/api/models/${model}/params/${param}`
-        let query = `?lat=${lat}&lon=${lon}&dt=${dt}&counts=${counts}`
+        let query = `?lat=${lat}&lon=${lon}&dt=${dt}`
         let res = await fetch(url+query).then(res => res.json())
         // No data for this point/parameter (e.g. outside the grid): skip the
         // curve instead of throwing and leaving a blank page.

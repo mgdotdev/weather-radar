@@ -34,17 +34,25 @@ class TestParsePollutant:
 
 # --- NowCast concentration algorithm ----------------------------------------
 
+def _nowcast(recent_first):
+    """The production NowCast for ONE point whose trailing concentrations are given MOST
+    RECENT FIRST (None = missing hour): the matrix function evaluated at the latest hour."""
+    chronological = [np.nan if v is None else v for v in reversed(recent_first)]
+    out = aqi._nowcast_matrix(np.array(chronological, dtype=float).reshape(-1, 1))[-1, 0]
+    return None if np.isnan(out) else float(out)
+
+
 class TestNowCastConcentration:
     def test_constant_series_returns_that_value(self):
         # No variability -> weight clamps to 1 -> plain mean of equal values.
-        nc = aqi._nowcast_concentration([10.0] * 12)
+        nc = _nowcast([10.0] * 12)
         assert abs(nc - 10.0) < 1e-9
 
     def test_recent_hours_weighted_more(self):
         # Most-recent-first: a high recent value with low older values should
         # pull NowCast ABOVE the simple mean (recent hours weigh more).
         series = [20.0] + [5.0] * 11
-        nc = aqi._nowcast_concentration(series)
+        nc = _nowcast(series)
         simple_mean = (20.0 + 5.0 * 11) / 12
         assert nc > simple_mean
 
@@ -52,21 +60,21 @@ class TestNowCastConcentration:
         # The whole point: NowCast of a recent spike is LOWER than the raw
         # most-recent hour (it's averaged with the calmer trailing hours).
         series = [50.0] + [5.0] * 11
-        nc = aqi._nowcast_concentration(series)
+        nc = _nowcast(series)
         assert nc < 50.0
 
     def test_insufficient_recent_data_returns_none(self):
         # Fewer than 2 of the 3 most-recent hours present -> undefined.
-        assert aqi._nowcast_concentration([None, None, 5.0, 5.0]) is None
+        assert _nowcast([None, None, 5.0, 5.0]) is None
 
     def test_missing_hours_skipped(self):
         # Gaps in older hours are fine as long as the recency rule is met.
-        nc = aqi._nowcast_concentration([10.0, 10.0, None, 10.0, None])
+        nc = _nowcast([10.0, 10.0, None, 10.0, None])
         assert nc is not None and nc > 0
 
     def test_fill_values_ignored(self):
         # 9999 is the NAQFC fill/no-data sentinel; treated as missing.
-        assert aqi._nowcast_concentration([9999.0, 9999.0, 5.0]) is None
+        assert _nowcast([9999.0, 9999.0, 5.0]) is None
 
 
 # --- prior-cycle resolution + archive layout --------------------------------

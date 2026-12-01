@@ -40,14 +40,12 @@ _SPECS = {
     "apparent-temperature": ("degF", -15.0, 70.0, False),
     "relative-humidity": ("percent", 15.0, 100.0, False),
     "sky-cover": ("percent", 0.0, 100.0, False),
-    "probability-of-precipitation": ("percent", 0.0, 100.0, False),
     "wind-speed": ("mph", 0.0, 30.0, False),
     "wind-gust": ("mph", 0.0, 45.0, False),
     "wind-direction": ("degrees", 0.0, 360.0, False),
     "visibility": ("mi", 0.0, 10.0, False),
     "quantitative-precipitation": ("in", 0.0, 1.5, True),
     "snowfall-amount": ("in", 0.0, 12.0, True),
-    "ice-accumulation": ("in", 0.0, 0.2, True),
     "pm25": ("AQI", 15.0, 140.0, False),
     "ozone": ("AQI", 15.0, 120.0, False),
 }
@@ -114,7 +112,6 @@ def _range(attribute, kind, q):
     if uom == "AQI":
         lo, hi = 0.0, 300.0                               # the fixed AQI display scale
     return _json({"min": lo, "max": hi, "uom": uom, "start": _iso(start), "end": _iso(end),
-                  "timeZone": None,
                   "extent": {"w": min(lons) - padx, "e": max(lons) + padx,
                              "s": min(lats) - pady, "n": max(lats) + pady}})
 
@@ -161,9 +158,7 @@ def respond(path, query):
         return None
     rest = parts[2:]
     if rest == ["prefetch", "stream"]:
-        return 200, {}, (json.dumps({"phase": "gridpoints", "done": 1, "total": 1}) + "\n").encode(), "application/x-ndjson"
-    if rest == ["prefetch"]:
-        return 204, {}, b"", "application/json"
+        return 200, {}, (json.dumps({"phase": "data", "done": 1, "total": 1}) + "\n").encode(), "application/x-ndjson"
     if rest == ["aqi", "range"]:
         return _range(query.get("pollutant", "pm25"), "aqi", query)
     if rest == ["aqi", "stream"]:

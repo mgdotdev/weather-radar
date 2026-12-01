@@ -22,6 +22,38 @@
         border-bottom: 2px solid transparent;
       }
       .ctltab.active { color: #1565c0; border-bottom-color: #1565c0; }
+      /* Page modal: the pin boxes' graph / forecast buttons show those pages in a
+         window over the map instead of leaving it. Fills small frames (a Home
+         Assistant card); a centered window on a big screen. No title bar: the page
+         fills the window and the close button floats over its top-right corner. */
+      #pageModal { position: fixed; inset: 0; z-index: 110; display: none;
+        background: rgba(0, 0, 0, 0.5); }
+      #pageModal.open { display: block; }
+      #pageModalPanel { position: absolute; top: 12px; bottom: 12px; left: 50%;
+        transform: translateX(-50%); width: min(1000px, calc(100% - 24px));
+        display: flex; flex-direction: column; overflow: hidden; background: #fff;
+        border-radius: 8px; box-shadow: 0 6px 28px rgba(0, 0, 0, 0.45);
+        font-family: sans-serif; }
+      /* White outline, transparent fill, the window's own corner radius. Thin dark lines on
+         both sides of the white border (and a faint dark edge on the X) keep it readable
+         over the light forecast page, where plain white would vanish. */
+      #pageModalClose { position: absolute; top: 8px; right: 8px; z-index: 2;
+        width: 32px; height: 32px; padding: 0; cursor: pointer;
+        border: 2px solid #fff; border-radius: 8px; background: transparent; color: #fff;
+        font-size: 15px; line-height: 1;
+        box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(0, 0, 0, 0.55),
+                    0 1px 5px rgba(0, 0, 0, 0.35);
+        text-shadow: 0 0 2px rgba(0, 0, 0, 0.9), 0 0 1px rgba(0, 0, 0, 0.9); }
+      #pageModalClose:hover { background: rgba(0, 0, 0, 0.25); }
+      #pageModalClose:focus-visible { outline: 2px solid #fff; outline-offset: 2px;
+        box-shadow: 0 0 0 4px #1565c0; }
+      #pageModalLoading { position: absolute; top: 50%; left: 50%;
+        transform: translate(-50%, -50%); color: #666; font-size: 13px; }
+      #pageModalFrame { flex: 1 1 auto; width: 100%; border: 0; background: #fff;
+        position: relative; }
+      @media (max-width: 600px), (max-height: 500px) {
+        #pageModalPanel { top: 4px; bottom: 4px; width: calc(100% - 8px); }
+      }
       /* Address search (glass panel): readable placeholder + thin scrollbar on
          the dark translucent background. */
       #addrSearchInput::placeholder { color: rgba(255,255,255,0.5); }
@@ -174,6 +206,15 @@
         padding: 8px 12px 6px; background: rgba(255,255,255,0.85); border-radius: 6px;
         box-shadow: 0 1px 4px rgba(0,0,0,0.3); font-family: sans-serif; font-size: 12px;
         color: #222; user-select: none;"></div>
+
+    <!-- Page modal: shows a pin's graph / forecast page over the map (see openPageModal). -->
+    <div id="pageModal" role="dialog" aria-modal="true" aria-label="Details" aria-hidden="true">
+      <div id="pageModalPanel">
+        <button id="pageModalClose" type="button" aria-label="Close" title="Close (Esc)">&#10005;</button>
+        <div id="pageModalLoading">Loading…</div>
+        <!-- the page's iframe (#pageModalFrame) is created when the window opens and removed when it closes -->
+      </div>
+    </div>
 
     <!-- Cursor readout: follows the pointer with the interpolated value. -->
     <div id="cursorReadout" style="position: fixed; z-index: 101; display: none;
@@ -360,8 +401,8 @@
     // taken, regardless of what renderType says.
     const isHeatmap = true
     // AQI (NAQFC) is a separate data path: gridded hourly air-quality forecast
-    // sampled server-side (no NOAA /points prefetch, no bundle). When true the
-    // client fetches the /aqi/* endpoints instead of the NOAA ensemble ones;
+    // sampled server-side (no NBM prefetch, no bundle). When true the
+    // client fetches the /aqi/* endpoints instead of the NBM ensemble ones;
     // the frame wire format is identical, so rendering/scrubbing is unchanged.
     // Mutable (follows `kind`) so a model switch flips the data path live.
     let isAqi = kind === "aqi"
@@ -370,6 +411,46 @@
     // the in-legend model <select> calls this so it can switch models WITHOUT
     // a full page reload. Falls back to a hard navigation if (somehow) called
     // before the map finished loading.
+    // Parameters for every graph opened from this map: `graph.<name>=<value>` on the map's
+    // URL reaches the graph page as `<name>=<value>` (title size and position, dark mode,
+    // the compact layout, the time step ...). The map decides what a graph is OF (models,
+    // lat, lon) and who may see it (token, fixture), so those are never taken from here.
+    const GRAPH_RESERVED = new Set(["models", "lat", "lon", "token", "fixture"])
+    function graphNamespaceParams() {
+      const out = []
+      for (const [k, v] of new URL(window.location.href).searchParams) {
+        if (!k.startsWith("graph.") || v === "") continue
+        const name = k.slice("graph.".length)
+        if (name && !GRAPH_RESERVED.has(name)) out.push([name, v])
+      }
+      return out
+    }
+    // A graph this map opened (in its pop-up window, or a new tab) reports when you drag or
+    // resize its title: those are settings for EVERY graph, so they go into THIS page's URL as
+    // `graph.titleX` / `graph.titleY` / `graph.titleSize` (where a Home Assistant card, and the
+    // preview that follows this URL, will find them). Only these three, only numbers, only from
+    // a page of this origin; null means "back to the default" and removes the parameter.
+    const GRAPH_REPORTABLE = new Set(["titleX", "titleY", "titleSize"])
+    window.addEventListener("message", (e) => {
+      if (e.origin !== window.location.origin) return
+      const d = e.data
+      if (!d || d.type !== "wr-graph-settings" || !d.settings || typeof d.settings !== "object") return
+      const u = new URL(window.location.href)
+      let changed = false
+      for (const [k, v] of Object.entries(d.settings)) {
+        if (!GRAPH_REPORTABLE.has(k)) continue
+        const key = "graph." + k
+        if (v === null) { if (u.searchParams.has(key)) { u.searchParams.delete(key); changed = true } }
+        else if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) { u.searchParams.set(key, v); changed = true }
+      }
+      if (changed) history.replaceState(null, "", u.toString())
+    })
+    // Keep every `graph.*` parameter when the page URL is rebuilt (a layer switch).
+    function carryGraphParams(u) {
+      for (const [k, v] of new URL(window.location.href).searchParams) {
+        if (k.startsWith("graph.")) u.searchParams.set(k, v)
+      }
+    }
     let switchModel = async (newModel) => {
       const u = new URL(`/map/models/${encodeURIComponent(newModel)}/`, window.location.origin)
       for (const k of ["lat", "lon", "width", "height", "dt", "zoom", "speed",
@@ -378,6 +459,7 @@
         const v = new URL(window.location.href).searchParams.get(k)
         if (v !== null) u.searchParams.set(k, v)
       }
+      carryGraphParams(u)
       window.location.assign(u.toString())
     }
     // Contour interval: the value delta between adjacent contour lines
@@ -395,9 +477,8 @@
     // Server-provided REQUESTED-area rectangle (w/e/s/n) from the range
     // payload's `extent`. buildField clamps its raster bounds to this so the
     // painted heatmap (and the area-outline box fit to it) matches the drawn
-    // box, rather than the bbox of NOAA gridpoint centers that snapped outside
-    // the request. Null until the range is fetched. (For NDFD/NBM it equals
-    // the lattice, so clamping is a no-op.)
+    // box. Null until the range is fetched. (The points ARE the sampling
+    // lattice, so clamping is normally a no-op.)
     let fieldExtentHint = null
     // Forecast time window (epoch seconds) for the current area, from the
     // range API — the FULL available range. Null until fetched.
@@ -406,18 +487,14 @@
     // the scrubber spans and the animation loops over. Defaults to the full
     // forecast window; always kept within [forecastStart, forecastEnd].
     let windowStart = null, windowEnd = null
-    // Timezone for displaying frame times. Frame times are UTC epochs and are
-    // rendered in the USER'S BROWSER-LOCAL zone (fmtTime uses Intl with no
-    // explicit zone when this is null). The server no longer ships a per-area
-    // IANA zone (it would require a NOAA /points round-trip), so this stays
-    // null; kept as a hook in case an explicit zone is ever reintroduced.
-    let mapTimeZone = null
+    // Frame times are UTC epochs, rendered in the USER'S BROWSER-LOCAL zone
+    // (fmtTime uses Intl with no explicit zone).
     let lastFeatures = []  // most recent frame's points (for instant re-render on contour-step change)
     let lastUnits = ""     // unit of the most recent frame (reused on re-render when uom omitted)
 
     // Grid resolution and interpolation smoothing for the contour field.
     // The isoband raster is GRID_MAX at most, but we ADAPT it per view toward
-    // the data's real resolution: NOAA gridpoints are ~2.5km apart, so a raster
+    // the data's real resolution: NBM's grid is ~2.5km, so a raster
     // cell finer than that adds geometric smoothness but no new data detail.
     // gridResFor() picks a size ~matching 2.5km cells for the current extent,
     // clamped to [GRID_MIN, GRID_MAX]. Smoothness comes ENTIRELY from denser
@@ -425,7 +502,7 @@
     // O(GRID^2 * K) per frame, kept affordable by the nearest-K bucket index.
     const GRID_MIN = 96
     const GRID_MAX = 256
-    // Target raster cell size in km (≈ NOAA gridpoint spacing). Finer than this
+    // Target raster cell size in km (≈ the NBM grid spacing). Finer than this
     // yields diminishing returns since the underlying points are ~2.5km apart.
     const TARGET_CELL_KM = 2.0
     function gridResFor(wKm, hKm) {
@@ -438,7 +515,7 @@
     const IDW_K = 12
     // IDW smoothing radius as a FRACTION of the actual point spacing (not an
     // absolute degree value). The field spacing shrinks when the server
-    // densifies (WR_NDFD_UPSAMPLE), so a relative radius sharpens the field
+    // densifies (WR_NBM_UPSAMPLE), so a relative radius sharpens the field
     // proportionally — denser points => tighter smoothing => true peaks show
     // through instead of being averaged flat. ~0.65x spacing keeps gradients
     // smooth (no "bull's-eye" rings) while letting a cell's nearest point
@@ -446,7 +523,7 @@
     const IDW_EPS_FRAC = 0.65
     // Fallback absolute smoothing radius (squared, deg^2) used only when the
     // point spacing can't be estimated (e.g. < 2 points). Matches the former
-    // hardcoded value tuned for ~2.5km NOAA gridpoint spacing.
+    // hardcoded value tuned for ~2.5km NBM grid spacing.
     const IDW_EPS_FALLBACK = 0.015 * 0.015
     // IDW weight power: w = 1/(d^2 + eps)^(POWER/2). Power 2 is classic
     // inverse-square; combined with the spacing-relative eps below and the
@@ -598,12 +675,11 @@
       positionSpinnerOverArea()
     }
     function hideSpinner() { spinnerEl.style.display = "none" }
-    // Progress label. With a known total (e.g. the /gridpoints fetch) show a
-    // "done / total" fraction. With total=0 (gridpoint RESOLUTION, whose total
-    // is indeterminate) show just the running count — "Resolving grid… 4454" —
-    // so there's visible motion without a misleading percentage. With no
-    // count at all, show the bare label.
-    const PHASE_LABELS = { points: "Resolving grid", gridpoints: "Fetching data" }
+    // Progress label. With a known total show a "done / total" fraction. With
+    // total=0 (an indeterminate total) show just the running count so there's
+    // visible motion without a misleading percentage. With no count at all, show
+    // the bare label.
+    const PHASE_LABELS = { data: "Fetching data" }
     function setSpinnerProgress(phase, done, total) {
       const label = PHASE_LABELS[phase] || "Loading"
       if (total) spinnerTextEl.textContent = `${label}… ${done} / ${total}`
@@ -718,7 +794,7 @@
       let h = 0x811c9dc5 >>> 0
       const mix = (x) => {
         // Fold a float into the hash via its rounded 1e4-scaled int (positions
-        // are degrees; 1e-4 deg ~ 11m, finer than any gridpoint spacing).
+        // are degrees; 1e-4 deg ~ 11m, finer than any grid spacing).
         const v = (Math.round(x * 1e4) | 0) >>> 0
         h ^= v & 0xff; h = Math.imul(h, 0x01000193) >>> 0
         h ^= (v >>> 8) & 0xff; h = Math.imul(h, 0x01000193) >>> 0
@@ -798,12 +874,11 @@
       minLon -= padLon; maxLon += padLon; minLat -= padLat; maxLat += padLat
 
       // Clamp the raster bounds to the server's REQUESTED-area rectangle (if
-      // provided). gridpoint centers can snap OUTSIDE the drawn box; without
-      // this the painted field + area box take the inflated point-cloud shape
-      // instead of what the user drew. We INTERSECT (never expand): the raster
+      // provided) so the painted field + area box match the drawn rectangle. We
+      // INTERSECT (never expand): the raster
       // fills the requested rectangle, sampling from all points (incl. those
       // just outside, which improves edge IDW). The hint is already padded
-      // server-side, so no extra pad here. No-op for NDFD/NBM (points==lattice).
+      // server-side, so no extra pad here. Normally a no-op (points==lattice).
       if (fieldExtentHint) {
         const h = fieldExtentHint
         minLon = Math.max(minLon, h.w); maxLon = Math.min(maxLon, h.e)
@@ -1740,11 +1815,11 @@
         closeBtn.addEventListener("click", remove)
         graphBtn.addEventListener("click", (ev) => {
           ev.stopPropagation()
-          openGraphAt(pin.lat, pin.lon)
+          openGraphAt(pin.lat, pin.lon, { modal: true, name: pin.name })
         })
         fcBtn.addEventListener("click", (ev) => {
           ev.stopPropagation()
-          openForecastAt(pin.lat, pin.lon, pin.name)
+          openForecastAt(pin.lat, pin.lon, pin.name, { modal: true })
         })
 
         pinsContainer.appendChild(marker)
@@ -2134,31 +2209,80 @@
           else closeAddrSearch()
         }
       })
-      // "See graph": open the forecast graph for this location in a new tab.
-      // The graph's `models` param maps model-type -> [attribute], e.g.
-      // {"observation": ["temperature"]}.
-      // Open the forecast graph for a location in a new tab. The graph's
-      // `models` param maps model-type -> [attribute], e.g. {observation:
-      // ["temperature"]}. Shared by the context menu and per-pin graph button.
-      function openGraphAt(glat, glon) {
+      // Page modal: show a page (the graph / forecast) in a window over the map instead
+      // of navigating away. Closed by the X, Escape (also while the page inside has
+      // focus), or a click on the backdrop. Closing blanks the frame so the page stops
+      // working. The page's iframe exists only while the window is open (an empty one on every map load would be
+      // an extra browsing context for a feature most sessions never use).
+      const pageModalEl = document.getElementById("pageModal")
+      let pageModalFrame = null
+      const pageModalLoading = document.getElementById("pageModalLoading")
+      const pageModalClose = document.getElementById("pageModalClose")
+      const pageModalOpen = () => pageModalEl.classList.contains("open")
+      function openPageModal(url, title) {
+        pageModalEl.setAttribute("aria-label", title)          // (no visible title bar: this names the dialog)
+        pageModalLoading.style.display = "block"
+        if (pageModalFrame) pageModalFrame.remove()
+        const frame = document.createElement("iframe")
+        frame.id = "pageModalFrame"
+        frame.title = title
+        frame.setAttribute("allow", "fullscreen")
+        frame.addEventListener("load", () => {
+          pageModalLoading.style.display = "none"
+          // Escape while the page inside has focus never reaches this document: listen there too.
+          try {
+            frame.contentWindow.addEventListener("keydown", (e) => { if (e.key === "Escape") closePageModal() })
+          } catch (_) {}
+        })
+        frame.src = url
+        pageModalFrame = frame
+        document.getElementById("pageModalPanel").appendChild(frame)
+        pageModalEl.classList.add("open")
+        pageModalEl.setAttribute("aria-hidden", "false")
+        pageModalClose.focus()
+      }
+      function closePageModal() {
+        if (!pageModalOpen()) return
+        pageModalEl.classList.remove("open")
+        pageModalEl.setAttribute("aria-hidden", "true")
+        if (pageModalFrame) { pageModalFrame.remove(); pageModalFrame = null }     // stops the page inside
+      }
+      pageModalClose.addEventListener("click", closePageModal)
+      pageModalEl.addEventListener("click", (e) => { if (e.target === pageModalEl) closePageModal() })
+      window.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || !pageModalOpen()) return
+        e.preventDefault(); e.stopPropagation()
+        closePageModal()
+      }, true)
+
+      // Open the forecast graph for a location. The graph's `models` param maps
+      // model-type -> [attribute], e.g. {observation: ["temperature"]}. Shared by the
+      // context menu (a new tab) and the per-pin graph button (`opts.modal`: a window
+      // over the map). `opts.name` (a pin's name) becomes the graph's editable title; the
+      // map's `graph.*` parameters (see graphNamespaceParams) customize every graph.
+      function openGraphAt(glat, glon, opts) {
         const models = JSON.stringify({ [kind]: [model] })
         const u = new URL("/graph/", window.location.origin)
         u.searchParams.set("models", models)
         u.searchParams.set("lat", glat.toFixed(6))
         u.searchParams.set("lon", glon.toFixed(6))
+        for (const [k, v] of graphNamespaceParams()) u.searchParams.set(k, v)   // the map's `graph.*` settings
+        if (opts && opts.name) u.searchParams.set("title", opts.name)         // a pin's own name wins over `graph.title`
         if (window.WR_TOKEN) u.searchParams.set("token", window.WR_TOKEN)
         if (new URL(window.location.href).searchParams.get("fixture") === "1") u.searchParams.set("fixture", "1")
-        window.open(u.toString(), "_blank")
+        if (opts && opts.modal) openPageModal(u.toString(), opts.name ? "Graph — " + opts.name : "Forecast graph")
+        else window.open(u.toString(), "_blank")
       }
       document.getElementById("ctxSeeGraph").addEventListener("click", () => {
         if (!menuLngLat) return
         openGraphAt(menuLngLat.lat, menuLngLat.lng)
         hideMenu()
       })
-      // Open the standard 7-day forecast for a location (new tab). Uses the
-      // dropdown model key (currentModel) so the forecast page can look up the
-      // model's profile; `name` optionally labels the location (a pin name).
-      function openForecastAt(glat, glon, name) {
+      // Open the standard 7-day forecast for a location (a new tab, or `opts.modal`: a
+      // window over the map). Uses the dropdown model key (currentModel) so the forecast
+      // page can look up the model's profile; `name` optionally labels the location (a
+      // pin name).
+      function openForecastAt(glat, glon, name, opts) {
         const u = new URL("/forecast/", window.location.origin)
         u.searchParams.set("model", currentModel)
         u.searchParams.set("lat", glat.toFixed(6))
@@ -2166,7 +2290,8 @@
         if (name) u.searchParams.set("name", name)
         if (window.WR_TOKEN) u.searchParams.set("token", window.WR_TOKEN)
         if (new URL(window.location.href).searchParams.get("fixture") === "1") u.searchParams.set("fixture", "1")
-        window.open(u.toString(), "_blank")
+        if (opts && opts.modal) openPageModal(u.toString(), name ? "Forecast — " + name : "Forecast")
+        else window.open(u.toString(), "_blank")
       }
       document.getElementById("ctxForecast").addEventListener("click", () => {
         if (!menuLngLat) return
@@ -2209,9 +2334,8 @@
         }
         let data = null
         try { data = await resp.json() } catch (_) {}
-        if (resp.ok && data && (data.ok || data.paths !== undefined)) {
-          window.alert("Added the current view to the hot cache"
-            + (data.paths !== undefined ? ` (tracking ${data.paths} NOAA path(s)).` : "."))
+        if (resp.ok && data && data.ok) {
+          window.alert("Added the current view to the hot cache.")
         } else {
           window.alert("Failed to add to hot cache: " + ((data && data.detail) || resp.statusText))
         }
@@ -2372,7 +2496,6 @@
         fieldExtentHint = null
         forecastStart = null; forecastEnd = null
         windowStart = null; windowEnd = null
-        mapTimeZone = null
         scrubberReady = false
         // Invalidate any in-flight frame load from the previous area so a
         // stale result can't render over the new one. The `loading` flag gates
@@ -2450,6 +2573,7 @@
             const v = new URL(window.location.href).searchParams.get(k)
             if (v !== null) u.searchParams.set(k, v)
           }
+          carryGraphParams(u)
           window.location.assign(u.toString())
           return
         }
@@ -2495,7 +2619,6 @@
         fieldExtentHint = null
         forecastStart = null; forecastEnd = null
         windowStart = null; windowEnd = null
-        mapTimeZone = null
         scrubberReady = false
         loadGeneration += 1
         loading = true
@@ -3146,7 +3269,7 @@
                 // never on abort/supersede — an aborted sweep hasn't proven
                 // those frames empty). The server omits a frame when it has no
                 // features (e.g. accumulation models early in the window with
-                // zero precip, or all gridpoints out of horizon). Without this,
+                // zero precip, or all points out of horizon). Without this,
                 // those grid slots stay "uncached" forever and every sweep
                 // re-requests them one-by-one (start==end) in an endless
                 // single-frame storm. Caching an empty FeatureCollection marks
@@ -3172,12 +3295,11 @@
       }
 
       // Stream prefetch progress from NOAA and drive the spinner with a live
-      // completed/total fraction per phase (resolving grid, then fetching
-      // data). Resolves once the area is fully cached. Falls back to the plain
-      // (blocking, no-progress) prefetch if streaming isn't available.
+      // completed/total fraction while the forecast grid loads. Resolves once it
+      // is loaded. Without a progress stream the frames simply load next.
       //
       // WATCHED-URL FAST PATH: the server emits a {"phase":"bundle","range":…}
-      // line instead of resolve/fetch progress when a precomputed bundle
+      // line instead of load progress when a precomputed bundle
       // matches this url. We apply that range and return true — the caller
       // then SKIPS fetchGlobalRange (range already set) and the frames stream
       // from the same bundle. Returns true iff a bundle short-circuited.
@@ -3192,9 +3314,8 @@
           resp = null
         }
         if (!resp || !resp.ok || !resp.body) {
-          // Fallback: blocking prefetch with a generic message.
+          // No progress stream: carry on with a generic message.
           showSpinner("Loading data…")
-          await fetch(`/api/models/prefetch?lat=${lat}&lon=${lon}&width=${width}&height=${height}`)
           return false
         }
         const reader = resp.body.getReader()
@@ -3231,7 +3352,7 @@
 
       // Fetch the fixed global value range for the current area (whole
       // forecast lifecycle) so colors/legend stay stable across frames.
-      // Apply a range payload ({min,max,uom,timeZone,start,end}) to the color
+      // Apply a range payload ({min,max,uom,start,end}) to the color
       // scale + playback window. Shared by fetchGlobalRange and the prefetch
       // bundle short-circuit so both set up identically.
       function applyRange(r) {
@@ -3250,12 +3371,11 @@
         if (ex && Number.isFinite(ex.w) && Number.isFinite(ex.e)
             && Number.isFinite(ex.s) && Number.isFinite(ex.n)) {
           lastFieldExtent = { w: ex.w, e: ex.e, s: ex.s, n: ex.n }
-          // Clamp the heatmap raster to this requested rectangle so snapped-
-          // outward gridpoint centers don't reshape the painted field / box.
+          // Clamp the heatmap raster to this requested rectangle so the painted
+          // field / box match what was drawn.
           fieldExtentHint = { w: ex.w, e: ex.e, s: ex.s, n: ex.n }
           updateAreaBox()
         }
-        mapTimeZone = (r && r.timeZone) || null
         const s = r && r.start ? Math.floor(Date.parse(r.start) / 1000) : NaN
         const e = r && r.end ? Math.floor(Date.parse(r.end) / 1000) : NaN
         if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
@@ -3501,19 +3621,18 @@
 
       function fmtTime(epochSec) {
         const d = new Date(epochSec * 1000)
-        // Format in the map center's timezone when known, else browser-local.
-        // Use a concise, readable layout with the short tz abbreviation.
+        // Browser-local zone, in a concise, readable layout with the short tz
+        // abbreviation.
         try {
           const opts = {
             weekday: "short", month: "short", day: "numeric", year: "numeric",
             hour: "2-digit", minute: "2-digit", second: "2-digit",
             timeZoneName: "short",
           }
-          if (mapTimeZone) opts.timeZone = mapTimeZone
           return new Intl.DateTimeFormat("en-US", opts).format(d)
         } catch (_) {
-          // Bad/unsupported tz id -> fall back to the browser-local string
-          // with the long tz name abbreviated to initials.
+          // Unsupported Intl -> fall back to the browser-local string with the
+          // long tz name abbreviated to initials.
           return d.toString().replace(
             /\(([^)]+)\)/,
             (_m, name) => "(" + name.split(/\s+/).map(w => w[0] || "").join("") + ")"

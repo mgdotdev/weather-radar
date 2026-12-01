@@ -13,9 +13,9 @@ sys.path.insert(0, os.path.dirname(__file__))        # the synthetic-model helpe
 pytest.importorskip("fastapi")
 
 from weather_radar.lib import framing as F                                      # noqa: E402
-from weather_radar.lib.models.ndfd_model import _NDFDPointModel                 # noqa: E402
+from weather_radar.lib.models.nbm_model import NBMPointModel                    # noqa: E402
 from weather_radar.lib.models.utils import BoundsError                          # noqa: E402
-from test_ndfd_frame_evaluator import KNOTS, T0, loop, point                    # noqa: E402
+from test_nbm_frame_evaluator import KNOTS, T0, loop, point                    # noqa: E402
 
 LAT, LON, W, H = 48.1, -116.2, 449.63, 397.11
 HALF = 1800
@@ -47,7 +47,6 @@ def env(tmp_path, monkeypatch):
             # the window runs PAST the points' horizon, so the last frames are wholly out of range
             return {"start": iso(T0), "end": iso(float(KNOTS[-1]) + 4 * 3600), "min": 0, "max": 100, "uom": "degF"}
     monkeypatch.setattr(m, "ENSEMBLE_KINDS", lambda: {"observation": Ens})
-    monkeypatch.setattr(m, "_is_ndfd", lambda: True)
 
     # the slow per-point path must never run: make it fail loudly instead of quietly producing Nones
     def boom(self, e): raise AssertionError("per-point predict_epoch was called")
@@ -64,7 +63,7 @@ def test_the_live_stream_emits_the_same_bytes_without_the_per_point_loop(env, mo
     epochs = list(range(start, end + 1, HALF))
     ref = {e: _expected(models, e, 10.0, 0.0) for e in epochs}        # computed with the real per-point loop first
     present = {e for e in epochs if any(v is not None for v in loop(models, e))}   # frames with any value at all
-    monkeypatch.setattr(_NDFDPointModel, "predict_epoch", boom)
+    monkeypatch.setattr(NBMPointModel, "predict_epoch", boom)
     resp = m.ensemble_series_stream("temperature", LAT, LON, start, end, HALF, None, W, H, "observation")
 
     async def drain():
@@ -98,7 +97,7 @@ def test_the_bundle_builder_writes_the_same_frames_without_the_per_point_loop(en
             break
         if any(v is not None for v in loop(models, e)):
             want[e] = _expected(models, e, 10.0, 0.0)
-    monkeypatch.setattr(_NDFDPointModel, "predict_epoch", boom)
+    monkeypatch.setattr(NBMPointModel, "predict_epoch", boom)
 
     out = b.build_bundle("temperature", LAT, LON, W, H, "observation", 300)
     assert out is not None
@@ -110,8 +109,8 @@ def test_the_bundle_builder_writes_the_same_frames_without_the_per_point_loop(en
     assert max(got) <= KNOTS[-1]                                                   # frames past the horizon were not written
 
 
-def test_the_json_source_still_uses_the_loop(env, monkeypatch):
-    """Models that aren't NBM/NDFD point models (the JSON gridpoints source) keep the per-point path."""
+def test_models_it_cannot_vectorize_still_use_the_loop(env, monkeypatch):
+    """Models the vectorized evaluator can't handle (anything that isn't an NBM point model) keep the per-point path."""
     b, m, models, boom = env
     calls = []
 

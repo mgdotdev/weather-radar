@@ -5,7 +5,7 @@ from scipy.interpolate import CubicSpline, PchipInterpolator
 
 from weather_radar.lib import framing
 from weather_radar.lib.area import MapCoordinate
-from weather_radar.lib.models.ndfd_model import _NDFDPointModel, frame_evaluator
+from weather_radar.lib.models.nbm_model import NBMPointModel, frame_evaluator
 from weather_radar.lib.models.utils import BoundsError
 
 T0 = 1_700_000_000.0
@@ -16,7 +16,7 @@ RNG = np.random.default_rng(11)
 def point(i, spline="cubic", start=None, end=None, nonneg=False, knots=KNOTS):
     y = np.cumsum(RNG.normal(0, 3, len(knots))) - 5
     sp = None if spline is None else (CubicSpline(knots, y) if spline == "cubic" else PchipInterpolator(knots, np.maximum.accumulate(y)))
-    return _NDFDPointModel(MapCoordinate(48 + i * 0.01, -116 + i * 0.01), sp,
+    return NBMPointModel(MapCoordinate(48 + i * 0.01, -116 + i * 0.01), sp,
                            knots[0] if start is None else start, knots[-1] if end is None else end,
                            "degF", nonneg, "temperature", 1.0)
 

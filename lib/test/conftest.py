@@ -1,5 +1,12 @@
 """Shared pytest fixtures."""
+import os
+import sys
+
 import pytest
+
+# The browser tests import their helpers (fixture_harness, each other) as siblings.
+# Make that work whatever directory pytest is started from, not just lib/test.
+sys.path.insert(0, os.path.dirname(__file__))
 
 
 @pytest.fixture(autouse=True)

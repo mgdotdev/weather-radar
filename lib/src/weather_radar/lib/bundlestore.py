@@ -17,7 +17,7 @@ color ``range`` and a ``meta`` block, plus ``epochs``), records 1..N are binary
 frames [epoch][N x int16] in ASCENDING epoch order (see weather_radar.lib.framing).
 
 Freshness: every layer carries ``meta.source_mtime``, a *data-version token*
-(a forecast-cycle id, or a file mtime for NDFD) that only ever increases when
+(a forecast-cycle id) that only ever increases when
 the source data changes. Layers of different tokens are never mixed: saving a
 layer with a NEWER token deletes the older layers, and a layer with an older
 token than what is stored is refused. The reader serves the layers whose token

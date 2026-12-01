@@ -42,9 +42,10 @@ class TestEndpoints:
     def test_prefetch_progress_is_ndjson_the_client_can_read(self):
         status, _, body, media = fx.respond("/api/models/prefetch/stream", Q)
         assert status == 200 and json.loads(body.decode().strip())["done"] == 1
+        assert json.loads(body.decode().strip())["phase"] == "data"      # a phase the client has a label for
 
-    def test_plain_prefetch_is_204(self):
-        assert fx.respond("/api/models/prefetch", Q)[0] == 204
+    def test_there_is_no_plain_prefetch_endpoint(self):
+        assert fx.respond("/api/models/prefetch", Q) is None
 
     @pytest.mark.parametrize("attr,uom,accum", [("temperature", "degF", False), ("snowfall-amount", "in", True),
                                                 ("relative-humidity", "percent", False), ("wind-speed", "mph", False)])

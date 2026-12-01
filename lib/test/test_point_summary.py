@@ -28,7 +28,7 @@ def client(monkeypatch):
 
     The fake sampler returns a constant value per attribute over a fixed 48h
     window, EXCEPT `wind_gust`, which returns None (simulating an attribute the
-    active source can't provide — e.g. not in NDFD CONUS)."""
+    source can't provide)."""
     now = datetime.now()
     start = now - timedelta(hours=1)
     end = now + timedelta(hours=48)
@@ -52,7 +52,6 @@ def client(monkeypatch):
         return sample, uom, start, end
 
     monkeypatch.setattr(models_mod, "_point_sampler", fake_sampler)
-    monkeypatch.setattr(models_mod, "weather_source", lambda: "gridpoints")
 
     app = FastAPI()
     app.include_router(models_mod.router, prefix="/api")
@@ -65,7 +64,7 @@ class TestPointSummary:
         assert r.status_code == 200
         body = r.json()
         assert set(body) == {"meta", "current", "hourly"}
-        assert body["meta"]["source"] == "gridpoints"
+        assert body["meta"]["source"] == "nbm"
         assert body["meta"]["lat"] == 47.6 and body["meta"]["lon"] == -116.8
         assert body["meta"]["window"]["start"] and body["meta"]["window"]["end"]
 

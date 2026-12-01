@@ -25,7 +25,7 @@ def _graph_html(url):
     g = lambda k, d: q[k][0] if k in q else d
     return app.graph(models=g("models", "{}"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
                      dark_mode=g("dark_mode", "true").lower() not in ("false", "0"),
-                     dt=int(g("dt", 450)), counts=int(g("counts", -1)),
+                     dt=int(g("dt", 450)),
                      ha=g("ha", "false").lower() in ("true", "1"))
 
 
@@ -102,7 +102,7 @@ class TestRoute:
         boot = json.loads(preview_html.split("const BOOT = ")[1].split("\n")[0])
         values = {e["value"] for e in boot["catalog"]}
         assert {"observation|temperature", "accumulation|snowfall-amount", "aqi|pm25"} <= values
-        assert boot["defaults"]["dt"] == 450 and boot["defaults"]["counts"] == -1
+        assert boot["defaults"]["dt"] == 450 and "counts" not in boot["defaults"]
         assert 'href="/ha-preview/"' in preview_html and 'class="nav here" href="/graph-preview/"' in preview_html
 
 
@@ -119,7 +119,7 @@ class TestControls:
 
     @pytest.mark.parametrize("control,value,param,expected", [
         ("lat", "47.5", "lat", "47.5"), ("lon", "-116.25", "lon", "-116.25"),
-        ("counts", "5", "counts", "5"), ("title", "Beehive Lake", "title", "Beehive Lake"),
+        ("title", "Beehive Lake", "title", "Beehive Lake"),
         ("titleX", "120", "titleX", "120"), ("titleY", "40", "titleY", "40"), ("titleSize", "30", "titleSize", "30"),
     ])
     def test_each_field_writes_its_parameter(self, pv, control, value, param, expected):
@@ -190,7 +190,8 @@ class TestCurves:
         assert pg.is_checked("#ha") and pg.input_value("#title") == "Home" and pg.input_value("#dt") == "900"
         assert float(pg.input_value("#lat")) == pytest.approx(47.77877)
         _wait_traces(pg, 2)
-        assert pg.evaluate("document.getElementById('frame').contentDocument.getElementById('graph').layout.font.size") == 12
+        size = pg.evaluate("document.getElementById('frame').contentDocument.getElementById('graph').layout.font.size")
+        assert 9 <= size <= 12                                          # the compact layout's text (it scales with the frame, capped at 12)
         assert errors == []
 
     def test_import_of_the_url_a_pin_button_opens(self, pv):
@@ -234,13 +235,13 @@ class TestLook:
         open_preview, _ = pv
         pg = open_preview()
         _wait_traces(pg, 1)
-        size = lambda: pg.evaluate("document.getElementById('frame').contentDocument.getElementById('graph').layout.font.size")
-        assert size() == 24
+        layout = lambda k: pg.evaluate(f"document.getElementById('frame').contentDocument.getElementById('graph').layout.{k}")
+        assert layout("legend.orientation") != "h"                      # the full layout: a legend box in the plot's corner
         pg.check("#ha")
         _wait_src(pg, "src.includes('ha=true')")
         _wait_traces(pg, 1)
-        assert size() == 12                                             # the Home-Assistant sized text
-        assert pg.evaluate("document.getElementById('frame').contentDocument.getElementById('graph').layout.legend.orientation") == "h"
+        assert layout("legend.orientation") == "h"                      # the compact one: a legend row across the top...
+        assert 9 <= layout("font.size") <= 12                           # ...with Home-Assistant sized text (scaled to the frame, capped at 12)
 
 
 class TestPlotFollowsTheFrame:
@@ -375,3 +376,23 @@ class TestSampleData:
         pg = open_preview()
         pg.uncheck("#fixture")
         pg.wait_for_function("!document.getElementById('frame').getAttribute('src').includes('fixture')")
+
+
+class TestNoCountsControl:
+    """`counts` was a knob only the removed JSON gridpoints source read; there is no control for it."""
+
+    def test_the_page_has_no_counts_field_and_never_writes_the_parameter(self, pv):
+        open_preview, errors = pv
+        pg = open_preview()
+        assert pg.query_selector("#counts") is None
+        assert "counts" not in pg.inner_text("body")
+        assert "counts" not in pg.inner_text("#urlOut")
+        assert errors == []
+
+    def test_an_old_url_with_counts_is_kept_as_is_in_the_read_only_other_parameters(self, pv):
+        open_preview, _ = pv
+        pg = open_preview()
+        pg.fill("#importUrl", ORIGIN + '/graph/?models=%7B%22observation%22%3A%5B%22temperature%22%5D%7D&lat=47.5&lon=-116.2&counts=5')
+        pg.click("#importBtn")
+        assert "counts=5" in pg.input_value("#extra")                   # not dropped by an edit
+        assert pg.input_value("#lat") == "47.5"

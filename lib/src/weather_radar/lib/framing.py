@@ -97,11 +97,6 @@ def encode_frame(epoch, vals, scale, offset, sentinel=SENTINEL):
     return _EPOCH.pack(int(epoch)) + iv.astype("<i2").tobytes()
 
 
-def frame_payload_len(n_points):
-    """Byte length of a frame payload for a grid of `n_points`."""
-    return 8 + n_points * 2
-
-
 def record(payload):
     """Prefix a payload with its 4-byte big-endian length -> a full record."""
     return _LEN.pack(len(payload)) + payload

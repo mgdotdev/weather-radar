@@ -132,17 +132,10 @@ container() {
       -v /etc/localtime:/etc/localtime:ro \
       -e LOG_LEVEL \
       -e WR_STREAM_TIMING \
-      -e WR_RESOLVE_TIMING \
-      -e NOAA_MAX_CONCURRENCY \
       -e NOAA_USER_AGENT \
       -e WR_APP_NAME \
       -e WR_CONTACT_EMAIL \
       -e GEOCODE_USER_AGENT \
-      -e WR_WEATHER_SOURCE \
-      -e NDFD_SECTOR \
-      -e NDFD_TTL_SECONDS \
-      -e NDFD_MISS_TTL_SECONDS \
-      -e WR_NDFD_UPSAMPLE \
       -e WR_AQI_UPSAMPLE \
       -e WR_NBM_UPSAMPLE \
       -e NBM_REGION \
@@ -171,17 +164,10 @@ server() {
           -v /etc/localtime:/etc/localtime:ro \
           -e LOG_LEVEL \
           -e WR_STREAM_TIMING \
-          -e WR_RESOLVE_TIMING \
-          -e NOAA_MAX_CONCURRENCY \
           -e NOAA_USER_AGENT \
           -e WR_APP_NAME \
           -e WR_CONTACT_EMAIL \
           -e GEOCODE_USER_AGENT \
-          -e WR_WEATHER_SOURCE \
-          -e NDFD_SECTOR \
-          -e NDFD_TTL_SECONDS \
-          -e NDFD_MISS_TTL_SECONDS \
-          -e WR_NDFD_UPSAMPLE \
           -e WR_AQI_UPSAMPLE \
           -e WR_NBM_UPSAMPLE \
           -e NBM_REGION \
@@ -207,7 +193,7 @@ server() {
 
 # Run the webserver in DEV mode: a single worker that hot-reloads on source
 # changes. (uvicorn --reload is incompatible with --workers, so dev mode is
-# always single-worker.) The background cache-writer/scheduler are respawned
+# always single-worker.) The background cache-writer is respawned
 # on each reload; the startup probe tolerates a lingering manager socket.
 dev() {
     if command -v docker >/dev/null 2>&1; then
@@ -218,17 +204,10 @@ dev() {
           -v /etc/localtime:/etc/localtime:ro \
           -e LOG_LEVEL \
           -e WR_STREAM_TIMING \
-          -e WR_RESOLVE_TIMING \
-          -e NOAA_MAX_CONCURRENCY \
           -e NOAA_USER_AGENT \
           -e WR_APP_NAME \
           -e WR_CONTACT_EMAIL \
           -e GEOCODE_USER_AGENT \
-          -e WR_WEATHER_SOURCE \
-          -e NDFD_SECTOR \
-          -e NDFD_TTL_SECONDS \
-          -e NDFD_MISS_TTL_SECONDS \
-          -e WR_NDFD_UPSAMPLE \
           -e WR_AQI_UPSAMPLE \
           -e WR_NBM_UPSAMPLE \
           -e NBM_REGION \

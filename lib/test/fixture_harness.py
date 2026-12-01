@@ -38,3 +38,25 @@ def map_html(url):
     return app.map(model, width=f("width", 293.8), height=f("height", 128.76),
                    lat=f("lat", 48.123221), lon=f("lon", -116.630892),
                    dt=int(f("dt", 3600)), speed=f("speed", 1.0))
+
+
+def _query(url):
+    q = parse_qs(urlparse(url).query)
+    return lambda k, d=None: q[k][0] if k in q else d
+
+
+def graph_html(url):
+    """What the real /graph/ route serves for this URL."""
+    import weather_radar.server.app as app
+    g = _query(url)
+    return app.graph(models=g("models", "{}"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
+                     dark_mode=g("dark_mode", "true").lower() not in ("false", "0"), dt=int(g("dt", 450)),
+                     ha=g("ha", "false").lower() in ("true", "1"))
+
+
+def forecast_html(url):
+    """What the real /forecast/ route serves for this URL."""
+    import weather_radar.server.app as app
+    g = _query(url)
+    return app.forecast(model=g("model", "temperature"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
+                        days=int(g("days", 7)), name=g("name"))

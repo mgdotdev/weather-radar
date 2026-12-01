@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from weather_radar.lib import aqi
+from aqi_reference import nowcast_concentration
 
 
 def _scalar(fn, c):
@@ -61,7 +62,7 @@ def _scalar_nowcast(col):
         lo = max(0, i - aqi.NOWCAST_HOURS + 1)
         trailing = [None if not np.isfinite(col[j]) else float(col[j])
                     for j in range(i, lo - 1, -1)]
-        nc = aqi._nowcast_concentration(trailing)
+        nc = nowcast_concentration(trailing)
         out.append(np.nan if nc is None else nc)
     return np.array(out)
 

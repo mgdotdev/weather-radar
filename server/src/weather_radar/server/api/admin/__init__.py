@@ -1,8 +1,9 @@
 """Admin API for the hot-cache watch-list.
 
-Lets an operator designate app URLs to be kept "hot" — the hot-cache scheduler
-(hotcache.py) proactively refreshes their NOAA data just before it expires, so
-navigating to a watched URL finds everything already cached and current.
+Lets an operator designate app URLs to be kept "hot" — the watch list
+(hotcache.py) is what the background builder reads to keep each watched map's
+bundle and each watched graph's point series built, so navigating to a watched
+URL finds everything already computed.
 
 Access control: these endpoints mutate server state, so they require the
 shared admin SESSION (established by the admin password login — see
@@ -51,19 +52,19 @@ class WatchBody(BaseModel):
 
 @router.get("/hotcache", response_class=JSONResponse)
 def hotcache_list(request: Request):
-    """List the currently watched URLs and scheduler stats."""
+    """List the currently watched URLs."""
     _authorize(request)
     try:
         return hotcache.list_watched()
-    except hotcache.SchedulerUnavailable:
-        raise HTTPException(status_code=503, detail="hot-cache scheduler unavailable")
+    except hotcache.HotCacheUnavailable:
+        raise HTTPException(status_code=503, detail="hot-cache unavailable")
 
 
 @router.get("/hotcache/stream")
 def hotcache_stream(request: Request):
     """Server-Sent Events feed of the watch-list, so the admin page gets PUSH
     updates instead of polling. One long-lived connection per client; the
-    server polls the scheduler locally and emits a `data:` event only when the
+    server polls the watch list locally and emits a `data:` event only when the
     serialized list CHANGES, plus a periodic keepalive comment to hold the
     connection through proxies. Authorized by the admin session (EventSource
     sends the same-origin cookie automatically).
@@ -76,8 +77,8 @@ def hotcache_stream(request: Request):
     def _snapshot():
         try:
             return hotcache.list_watched()
-        except hotcache.SchedulerUnavailable:
-            return {"error": "scheduler unavailable"}
+        except hotcache.HotCacheUnavailable:
+            return {"error": "hot cache unavailable"}
         except Exception:
             return {"error": "unavailable"}
 
@@ -86,7 +87,7 @@ def hotcache_stream(request: Request):
         yield "retry: 3000\n\n"
         last = None
         last_keepalive = _time.time()
-        # Poll the (local, cheap) scheduler; push only on change. A keepalive
+        # Poll the (local, cheap) watch list; push only on change. A keepalive
         # comment every ~15s keeps intermediaries from closing an idle stream.
         while True:
             snap = _snapshot()
@@ -119,8 +120,8 @@ def hotcache_add(request: Request, body: WatchBody):
         raise HTTPException(status_code=400, detail="url is required")
     try:
         result = hotcache.watch(url)
-    except hotcache.SchedulerUnavailable:
-        raise HTTPException(status_code=503, detail="hot-cache scheduler unavailable")
+    except hotcache.HotCacheUnavailable:
+        raise HTTPException(status_code=503, detail="hot-cache unavailable")
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("error", "could not watch url"))
     return result
@@ -132,5 +133,5 @@ def hotcache_remove(request: Request, url: str):
     _authorize(request)
     try:
         return hotcache.unwatch(url)
-    except hotcache.SchedulerUnavailable:
-        raise HTTPException(status_code=503, detail="hot-cache scheduler unavailable")
+    except hotcache.HotCacheUnavailable:
+        raise HTTPException(status_code=503, detail="hot-cache unavailable")

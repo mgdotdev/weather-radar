@@ -30,11 +30,6 @@ GRAPH_DEFAULT_DT = 450
 PIN_STEPS = (GRAPH_DEFAULT_DT, 3600)
 
 
-def _grib_source():
-    from weather_radar.lib.models import weather_source
-    return weather_source() in ("ndfd", "nbm")
-
-
 def _token(kind, param):
     """Current data-version token for this attribute (None if unknown)."""
     try:
@@ -42,6 +37,15 @@ def _token(kind, param):
         return _source_token(param, kind)
     except Exception:
         return None
+
+
+def _graph_dt(q):
+    """The map URL's `graph.dt` (a positive number of seconds), else None."""
+    try:
+        v = float(q["graph.dt"][0])
+    except (KeyError, IndexError, ValueError):
+        return None
+    return v if v > 0 else None
 
 
 def _compute(kind, param, lat, lon, dt):
@@ -70,9 +74,8 @@ def _store_in_background(path, data, token, managed=False):
 
 def point_series(kind, param, lat, lon, dt):
     """The series for the graph endpoint: from the cache when current, else
-    computed (and cached for next time). Gridded sources only (NBM/NDFD and the
-    AQI grid) — the JSON gridpoints source has no cheap data-version check, so
-    it never reaches here."""
+    computed (and cached for next time). Gridded sources only (NBM and the AQI
+    grid), each of which has a cheap data-version check."""
     token = _token(kind, param)
     path = seriescache.path_for(kind, param, lat, lon, dt)
     if token is not None:
@@ -119,7 +122,10 @@ def targets_for_url(url):
                 lat, lon = float(f[0]), float(f[1])
             except (ValueError, IndexError):
                 continue
-            for dt in PIN_STEPS:
+            # The pin's graph button opens the graph at ITS time step: the map's `graph.dt`
+            # when set (see map.html graphNamespaceParams), else the graph page's default.
+            graph_dt = int(_graph_dt(q) or GRAPH_DEFAULT_DT)
+            for dt in (graph_dt,) + tuple(s for s in PIN_STEPS if s != GRAPH_DEFAULT_DT):
                 out.append((kind, attr, lat, lon, dt))
     elif parts == ["graph"]:
         lat, lon = num("lat"), num("lon")
@@ -146,8 +152,6 @@ def warm(kind, param, lat, lon, dt):
     """Make sure one series is cached for the current data, marked as managed
     (so it keeps being served while the next cycle's is built). Returns one of
     "fresh", "marked", "built", "skipped", "empty"."""
-    if kind != "aqi" and not _grib_source():
-        return "skipped"      # (AQI is gridded whatever the weather source is)
     token = _token(kind, param)
     if token is None:
         return "skipped"

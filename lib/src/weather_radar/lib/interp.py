@@ -1,6 +1,6 @@
 """Shared stage-2 SPATIAL densification for gridded forecast fits.
 
-Both the NDFD (lib/ndfd.py) and AQI (lib/aqi.py) sources fit one 1-D temporal
+Both the NBM (lib/nbm.py) and AQI (lib/aqi.py) sources fit one 1-D temporal
 interpolator PER native lattice point (stage 1): a `f(epoch) -> value` spline.
 That handles time (irregular knots, fill/no-data) per point but leaves spatial
 resolution at the native grid — the client then IDW-rasters it.
@@ -16,7 +16,7 @@ lattice), it:
      native interval, endpoint-inclusive), giving each dense point a value
      series over the native knots;
   3. re-fits a temporal interpolator per dense point via the caller's own
-     `fit_fn` (so NDFD/AQI keep their exact fitting semantics).
+     `fit_fn` (so NBM/AQI keep their exact fitting semantics).
 
 The native lattice axes are recovered from the point coordinates themselves
 (the lattice is regular: coord = index*step), so this needs no `area` object
@@ -45,13 +45,13 @@ def upsample_env(var_name, default=1):
     return max(k, 1)
 
 
-# Default fill/no-data sentinel for the grid sources (NDFD/NBM both use 9999).
+# Default fill/no-data sentinel for the grid sources (NBM uses 9999).
 FILL = 9999.0
 
 
 def fit_column(raw, epochs, start_epoch, convert, accumulate, fill=FILL):
     """SHARED stage-1 temporal fit for one lattice point — the single
-    implementation used by the NDFD, NBM, and AQI sources so their fitting
+    implementation used by the NBM and AQI sources so their fitting
     semantics can't drift.
 
     Fits `raw` (values over absolute-epoch `epochs`) to an interpolator mapping

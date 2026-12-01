@@ -7,7 +7,7 @@ forecast cycle pays for parsing ~100 full-grid frames (~11 s for NBM). Caching
 the RESULT lets any worker answer from a file read instead.
 
 Each entry is stamped with the data-version token also used by the bundles (the
-forecast-cycle id for NBM, a file mtime for NDFD), so an entry is only served
+forecast-cycle id for NBM), so an entry is only served
 for the data it was computed from:
   * token equals the current one      -> served;
   * entry is NEWER than our view      -> served (our token lags);

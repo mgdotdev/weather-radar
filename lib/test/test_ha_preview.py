@@ -16,7 +16,7 @@ pytest.importorskip("jinja2")
 pytest.importorskip("fastapi")
 
 import test_page_smoke as S                                   # noqa: E402  (shared constants)
-from fixture_harness import serve_api, map_html              # noqa: E402
+from fixture_harness import serve_api, map_html, graph_html   # noqa: E402
 
 ORIGIN = S.ORIGIN
 AQI_URL = f"/map/models/{S.MODEL}/?{S.QUERY}"                 # 6 pins, pinBoxes, legend position
@@ -47,6 +47,8 @@ def pv(preview_html):
                 return route.fulfill(body=preview_html, content_type="text/html; charset=utf-8")
             if path.startswith("/map/models/"):
                 return route.fulfill(body=map_html(url), content_type="text/html; charset=utf-8")
+            if path == "/graph/":                                     # (the pin buttons' pop-up window)
+                return route.fulfill(body=graph_html(url), content_type="text/html; charset=utf-8")
             return serve_api(route, open_preview.seen)
         ctx.route(f"{ORIGIN}/**", handle)
 
@@ -169,6 +171,73 @@ class TestControls:
         _wait_src(pg, "src.includes('lat=9')")
         q = _src_params(pg)[1]
         assert q["render"] == "heatmap" and q["step"] == "2"
+
+
+class TestGraphNamespaceInThePreview:
+    def test_graph_parameters_are_kept_untouched_through_editing(self, pv):
+        open_preview, errors = pv
+        pg = open_preview()
+        pg.fill("#importUrl", f"{ORIGIN}/map/models/temperature/?lat=1&lon=2&width=3&height=4&dt=3600"
+                              "&graph.titleSize=30&graph.titleX=120&graph.dark_mode=false")
+        pg.click("#importBtn")
+        pg.fill("#lat", "9"); pg.press("#lat", "Tab")
+        _wait_src(pg, "src.includes('lat=9')")
+        q = _src_params(pg)[1]
+        assert (q["graph.titleSize"], q["graph.titleX"], q["graph.dark_mode"]) == ("30", "120", "false")
+        out = pg.inner_text("#urlOut")
+        assert "graph.titleSize=30" in out and "graph.titleX=120" in out and "graph.dark_mode=false" in out
+        assert errors == []
+
+
+class TestGraphSettingsInThePreview:
+    """Dragging or resizing a graph's title inside the preview must land in the URL (and card) you
+    copy for Home Assistant — as the map's `graph.titleX/titleY/titleSize`."""
+
+    def _open_graph(self, pv):
+        pg, frame, errors, op = _ready_map(pv)
+        frame().locator('#pins span[title^="Open forecast graph"]').first.dispatch_event("click")
+        g = pg.frame_locator("#frame").frame_locator("#pageModalFrame")
+        g.locator("#pageTitleText").wait_for(timeout=20000)
+        pg.wait_for_timeout(800)
+        # (with the pop-up open the LAST child frame is the graph, so name the map's frame explicitly)
+        map_frame = lambda: pg.query_selector("#frame").content_frame()
+        return pg, map_frame, errors, g
+
+    def _urls(self, pg):
+        return pg.inner_text("#urlOut"), pg.inner_text("#yamlOut")
+
+    def test_dragging_the_title_puts_its_position_in_the_url_for_home_assistant(self, pv):
+        pg, frame, errors, g = self._open_graph(pv)
+        assert "graph.titleX" not in self._urls(pg)[0]
+        box = g.locator("#pageTitle").bounding_box()
+        pg.mouse.move(box["x"] + 12, box["y"] + 8); pg.mouse.down(); pg.mouse.move(box["x"] + 70, box["y"] + 50, steps=8); pg.mouse.up()
+        pg.wait_for_function("document.getElementById('urlOut').textContent.includes('graph.titleX=')", timeout=8000)
+        url, yaml = self._urls(pg)
+        assert "graph.titleX=" in url and "graph.titleY=" in url
+        assert "graph.titleX=" in yaml                                              # and in the card snippet
+        assert frame().evaluate("window.__marker") == 99                             # without reloading the map
+        assert errors == []
+
+    def test_resizing_the_title_puts_its_size_in_the_url_for_home_assistant(self, pv):
+        pg, frame, errors, g = self._open_graph(pv)
+        grip = g.locator("#pageTitleGrip").bounding_box()
+        pg.mouse.move(grip["x"] + 4, grip["y"] + 4); pg.mouse.down(); pg.mouse.move(grip["x"] + 4, grip["y"] + 44, steps=6); pg.mouse.up()
+        pg.wait_for_function("document.getElementById('urlOut').textContent.includes('graph.titleSize=')", timeout=8000)
+        assert "graph.titleSize=" in self._urls(pg)[1]
+        assert "graph.titleX=" not in self._urls(pg)[0]                              # only what changed
+        assert frame().evaluate("window.__marker") == 99
+        assert errors == []
+
+    def test_the_preview_saves_them_with_the_rest_of_its_state(self, pv):
+        import urllib.parse
+        pg, frame, errors, g = self._open_graph(pv)
+        box = g.locator("#pageTitle").bounding_box()
+        pg.mouse.move(box["x"] + 12, box["y"] + 8); pg.mouse.down(); pg.mouse.move(box["x"] + 60, box["y"] + 40, steps=8); pg.mouse.up()
+        pg.wait_for_function("document.getElementById('urlOut').textContent.includes('graph.titleX=')", timeout=8000)
+        pg.wait_for_timeout(500)
+        saved = urllib.parse.unquote(urllib.parse.unquote(pg.evaluate("location.hash")))
+        assert "graph.titleX=" in saved and "graph.titleY=" in saved                 # restorable from the preview's own address
+        assert errors == []
 
 
 class TestPins:

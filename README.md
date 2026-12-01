@@ -4,18 +4,20 @@ This repo is an attempt to build a self-hosted weather forcasting api and map
 app.
 
 NOAA forecasting models are free to the public. In an attempt to democratize
-the public's access to that data, *their* data, this repository wraps the NOAA
-api's behind a local api for more rapid consumption, with the necessary caching
-and interpolation methods for functionalizing data across time and space.
+the public's access to that data, *their* data, this repository serves NOAA's
+National Blend of Models (NBM) forecast grids and the NAQFC air-quality forecast
+from a local api and map, with the caching and interpolation methods needed to
+use that data across time and space (any time step, any area).
 
-This is still a work in progress! MVP will be a precipitation model, but expect
-the supported models to expand.
+Layers: temperature, dewpoint, apparent temperature, relative humidity, wind
+speed and gust, sky cover, visibility, precipitation and snowfall (as totals or
+per interval), and air quality (PM2.5 and ozone, raw or NowCast).
 
 ## Running with Docker Compose
 
 The repo ships a `docker-compose.yml` and `.env.example`. The image self-starts
 the server (uvicorn `--factory`, `WR_WORKERS` workers) and listens on port 8000.
-All state — the NOAA cache, downloaded GRIB files, the server log, and the
+All state — the downloaded GRIB data and caches, the server log, and the
 minted access tokens — lives under `/data`, so mount a persistent volume there
 to keep tokens and the warm cache across restarts.
 
@@ -27,8 +29,8 @@ cp .env.example .env
 
 Fill in `.env`:
 
-- `WR_CONTACT_EMAIL` — your email. api.weather.gov requires a User-Agent and
-  asks that it include a contact; it's sent as `weather-radar (your@email)`.
+- `WR_CONTACT_EMAIL` — your email. NOAA asks that the User-Agent identify your
+  app and include a contact; it's sent as `weather-radar (your@email)`.
 - `WR_ADMIN_PASSWORD_HASH` and `WR_ADMIN_SECRET` — see below.
 
 ### 2. Generate admin credentials
@@ -126,6 +128,21 @@ survive a reload and a model switch, and invalid values are ignored. On
 `/ha-preview/` they have their own fields: typing a center moves the map in
 place, and panning inside the preview fills them in.
 
+A pin box's graph (📈) and forecast (🌤️) buttons open those pages in a window over
+the map instead of leaving it, so a dashboard card keeps its place: close it with ✕,
+Escape or a click outside. The window's "New tab" link opens the page the old way, and
+the right-click menu's "See graph" / "Forecast" still open a new tab.
+
+Settings for the graphs the map opens go in the map URL under a `graph.` prefix, and
+reach every graph (a pin's 📈 window and the right-click "See graph") as that graph's own
+parameter: `graph.titleSize=30&graph.titleX=120&graph.titleY=60` sizes and places the
+graph's title, `graph.dark_mode=false` gives a light graph, `graph.ha=true` the compact
+layout, `graph.dt=900` a 15-minute step (the hot cache pre-warms pin graphs at that step).
+A pin's name is the title of its graph and wins over `graph.title`, which names the
+graphs that have no pin. `models`, `lat`, `lon`, `token` and `fixture` are the map's to
+set and are ignored under the prefix; empty values are skipped. The prefix survives
+switching layers, and `/ha-preview/` keeps these parameters as they are.
+
 The map's credit button (the basemap's required © OpenStreetMap / CARTO notice) is
 hidden by default and the distance scale sits in the top-right corner. Tick
 "Show map credits" in Settings, or add `attribution=1`, to show the button.
@@ -140,7 +157,6 @@ Key environment variables (see `.env.example` for the full list):
 | `WR_CONTACT_EMAIL` | Contact email sent in the NOAA / Nominatim User-Agent. |
 | `WR_ADMIN_PASSWORD_HASH` | scrypt hash gating the `/admin` token-management page. |
 | `WR_ADMIN_SECRET` | Stable key signing admin sessions (survives restarts). |
-| `WR_WEATHER_SOURCE` | `nbm` (default), `ndfd`, or `gridpoints`. |
 | `WR_WORKERS` | uvicorn worker count. |
 | `CACHE_DIR` / `WR_AUTH_DIR` / `LOG_DIR` | State locations (default `/data`). |
 

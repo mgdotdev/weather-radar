@@ -1,6 +1,6 @@
 """Fast lat/lon -> grid-cell lookup for GRIB Lambert Conformal grids.
 
-NBM (and NDFD) publish on a projected Lambert Conformal grid, so a cell's lat/lon
+NBM publishes on a projected Lambert Conformal grid, so a cell's lat/lon
 isn't a simple function of its array index. The generic answer is a spatial
 index over every cell's lat/lon (a scipy cKDTree over ~3.7M points: slow to
 build, ~100+ MB, and measured in degrees rather than km). But the grid is a
@@ -270,7 +270,7 @@ def uniform_scan_values(values, get):
     row running the same direction) that the grid index and eccodes' lat/lon
     arrays use.
 
-    With alternativeRowScanning=1 (NBM and NDFD set it), GRIB stores every
+    With alternativeRowScanning=1 (NBM sets it), GRIB stores every
     other row in REVERSE order, and eccodes' codes_get_values returns them in
     that stored order. Reading them as uniform rows pairs each odd row's values
     with the wrong cells — data from the other side of the grid — which shows

@@ -9,7 +9,7 @@ dominated large-area animation payloads.
 Covered here (no FastAPI needed):
   * aqi.predict_area(fixed_grid=True) + grid_points — values-only frames with
     fixed-length vals and nulls; legacy self-contained mode still works.
-  * bundle grid header write + serve_bundle_epochs(emit_header=...) round-trip.
+  * bundle grid header write + the bundle feed (open_bundle_feed) round-trip.
 """
 import json
 import os
@@ -34,6 +34,19 @@ def _fit(start=1_793_883_600, hours=6):
         "points": [[-116.9, 47.2], [-116.8, 47.2], [-116.7, 47.2], [-116.6, 47.2]],
         "splines": [spline(10), None, spline(50), spline(90)],
     }
+
+
+def serve_via_feed(b, params, epochs, covered, emit_header=False):
+    """What the stream does with a bundle: the stored records for `epochs` (the grid header
+    first when asked), going through the same open_bundle_feed the live endpoint uses.
+    Adds the epochs the bundle supplied to `covered`."""
+    feed = b.open_bundle_feed(*params, epochs)
+    if feed is None:
+        return
+    if emit_header:
+        yield feed.header_record()
+    yield from feed.upto(None)
+    covered |= feed.held
 
 
 class TestAqiGridFormat:
@@ -128,8 +141,7 @@ class TestBundleGridFormat:
                               {"time": 2000, "vals": [11, None]},
                               {"time": 3000, "vals": [12, 22]}]))
         covered = set()
-        out = list(b.serve_bundle_epochs(*self.PARAMS, [1000, 3000], covered,
-                                         emit_header=True))
+        out = list(serve_via_feed(b, self.PARAMS, [1000, 3000], covered, emit_header=True))
         # Each yielded item is one length-prefixed record. First = grid header,
         # then the two matching frames.
         assert len(out) == 3
@@ -157,8 +169,7 @@ class TestBundleGridFormat:
                         self._header(coords=[[-116.9, 47.2]], rng=False),
                         iter([{"time": 2000, "vals": [11]}]))
         covered = set()
-        out = list(b.serve_bundle_epochs(*self.PARAMS, [2000], covered,
-                                         emit_header=False))
+        out = list(serve_via_feed(b, self.PARAMS, [2000], covered, emit_header=False))
         assert len(out) == 1
         assert F.decode_frame_epoch(next(F.iter_records(out[0]))) == 2000
         assert covered == {2000}
@@ -166,8 +177,7 @@ class TestBundleGridFormat:
     def test_serve_missing_bundle_yields_nothing(self, tmp_path, monkeypatch):
         b = self._mk(tmp_path, monkeypatch)
         covered = set()
-        out = list(b.serve_bundle_epochs("pm25", 1, 2, 10, 10, "aqi",
-                                         [1000], covered, emit_header=True))
+        out = list(serve_via_feed(b, ("pm25", 1, 2, 10, 10, "aqi"), [1000], covered, emit_header=True))
         assert out == [] and covered == set()
 
 
@@ -194,7 +204,7 @@ class TestBundleLayersThroughServer:
     def _serve(self, b, wanted):
         from weather_radar.lib import framing as F
         covered = set()
-        recs = list(b.serve_bundle_epochs(*self.PARAMS, wanted, covered))
+        recs = list(serve_via_feed(b, self.PARAMS, wanted, covered))
         return [F.decode_frame_epoch(next(F.iter_records(r))) for r in recs], covered
 
     def test_key_has_no_dt_and_one_bundle_per_area(self, b):

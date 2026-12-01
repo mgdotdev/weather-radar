@@ -30,7 +30,6 @@ def ps(tmp_path, monkeypatch):
     sc._READ_CACHE.clear()
     state = {"token": 100.0, "computes": []}
     monkeypatch.setattr(ps, "_token", lambda kind, param: state["token"])
-    monkeypatch.setattr(ps, "_grib_source", lambda: True)
 
     def compute(kind, param, lat, lon, dt):
         state["computes"].append((kind, param, round(lat, 4), round(lon, 4), dt))
@@ -84,7 +83,6 @@ class TestEndpointCache:
 
     def test_graph_endpoint_uses_it(self, ps, monkeypatch):
         import weather_radar.server.api.models as m
-        monkeypatch.setattr(m, "weather_source", lambda: "nbm")
         a = m.models("observation", "temperature", 47.7, -116.7, dt=450); _join_saves()
         b = m.models("observation", "temperature", 47.7, -116.7, dt=450)
         assert a == b == RESULT and len(ps.state["computes"]) == 1
@@ -159,10 +157,7 @@ class TestWarm:
         assert ps.warm("observation", "temperature", 47.7, -116.7, 450) == "built"
         assert sc.read(path)["token"] == 200.0
 
-    def test_skips_non_grib_sources_and_unknown_tokens(self, ps, monkeypatch):
-        monkeypatch.setattr(ps, "_grib_source", lambda: False)
-        assert ps.warm("observation", "temperature", 1, 2, 450) == "skipped"
-        monkeypatch.setattr(ps, "_grib_source", lambda: True)
+    def test_skips_unknown_tokens(self, ps, monkeypatch):
         ps.state["token"] = None
         assert ps.warm("observation", "temperature", 1, 2, 450) == "skipped"
 
@@ -294,9 +289,8 @@ class TestAqiPointSeries:
 
 
 class TestAqiGraphEndpoint:
-    def test_works_whatever_the_weather_source(self, ps, aqi_fit, monkeypatch):
+    def test_aqi_graph_endpoint_answers(self, ps, aqi_fit, monkeypatch):
         import weather_radar.server.api.models as m
-        monkeypatch.setattr(m, "weather_source", lambda: "gridpoints")
         monkeypatch.setattr(ps, "_compute", lambda kind, param, lat, lon, dt:
                             m._point_series(kind, param, lat, lon, dt))
         fc = m.models("aqi", "pm25", LAT, LON, dt=450)
@@ -304,7 +298,6 @@ class TestAqiGraphEndpoint:
 
     def test_second_request_is_served_from_the_cache(self, ps, aqi_fit, monkeypatch):
         import weather_radar.server.api.models as m
-        monkeypatch.setattr(m, "weather_source", lambda: "gridpoints")
         calls = []
         real = m._point_series
         monkeypatch.setattr(ps, "_compute", lambda *a: (calls.append(a), real(*a))[1])
@@ -315,13 +308,39 @@ class TestAqiGraphEndpoint:
     def test_first_ever_request_is_cached_even_though_no_grid_was_on_disk_before(self, ps, aqi_fit, monkeypatch):
         # token unknown BEFORE the compute (nothing downloaded yet), known after
         import weather_radar.server.api.models as m
-        monkeypatch.setattr(m, "weather_source", lambda: "gridpoints")
         seq = iter([None, 100.0, 100.0, 100.0])
         monkeypatch.setattr(ps, "_token", lambda kind, param: next(seq))
         a = m.models("aqi", "pm25", LAT, LON, dt=450); _join_saves()
         assert sc.read(sc.path_for("aqi", "pm25", LAT, LON, 450)) is not None
 
-    def test_warm_works_for_aqi_even_when_the_weather_source_is_not_gridded(self, ps, monkeypatch):
-        monkeypatch.setattr(ps, "_grib_source", lambda: False)
+    def test_warm_builds_an_aqi_series(self, ps, monkeypatch):
         assert ps.warm("aqi", "pm25", LAT, LON, 450) == "built"
-        assert ps.warm("observation", "temperature", LAT, LON, 450) == "skipped"
+
+
+class TestGraphDtFromTheMap:
+    """The map's `graph.dt` is the step the pin graph buttons open at, so that is the one to pre-warm."""
+
+    BASE = ("http://x/map/models/temperature/?lat=48.1&lon=-116.2&width=80&height=60"
+            "&pins=47.7%2C-116.7%2CHome%3B48.6%2C-116.6%2CBeehive")
+
+    def _steps(self, extra=""):
+        import weather_radar.server.pointseries as ps
+        return sorted({t[4] for t in ps.targets_for_url(self.BASE + extra)})
+
+    def test_by_default_the_graph_page_default_and_the_forecast_hour(self):
+        assert self._steps() == [450, 3600]
+
+    def test_graph_dt_replaces_the_graph_step_and_leaves_the_forecast_alone(self):
+        assert self._steps("&graph.dt=900") == [900, 3600]
+
+    def test_every_pin_gets_both_steps(self):
+        import weather_radar.server.pointseries as ps
+        t = ps.targets_for_url(self.BASE + "&graph.dt=900")
+        assert sorted((round(x[2], 1), x[4]) for x in t) == [(47.7, 900), (47.7, 3600), (48.6, 900), (48.6, 3600)]
+
+    @pytest.mark.parametrize("bad", ["abc", "0", "-300", "", "nan"])
+    def test_a_useless_graph_dt_falls_back_to_the_default(self, bad):
+        assert self._steps(f"&graph.dt={bad}") == [450, 3600]
+
+    def test_the_maps_own_dt_is_a_different_thing(self):
+        assert self._steps("&dt=900") == [450, 3600]

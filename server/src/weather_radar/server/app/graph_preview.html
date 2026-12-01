@@ -47,8 +47,6 @@
   </div></details>
 
   <details><summary>Advanced</summary><div class="grp">
-    <label class="full">Data points to read (<code>counts</code>) <input id="counts" type="number" step="1"></label>
-    <div class="hint full">-1 = all. Only the JSON gridpoints source uses it.</div>
     <label class="full">Other parameters, kept as-is (read-only)<textarea id="extra" rows="2" readonly></textarea></label>
   </div></details>
 </div>
@@ -67,7 +65,7 @@
   // ---- state -------------------------------------------------------------
   // The state is the graph page's URL, parsed. `extra` keeps any parameter this
   // page has no control for, so editing never drops it.
-  const KNOWN = ["models", "lat", "lon", "dt", "counts", "ha", "dark_mode",
+  const KNOWN = ["models", "lat", "lon", "dt", "ha", "dark_mode",
                  "title", "titleX", "titleY", "titleSize", "token"]
   const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : null }
   const trim = (n, d) => String(+n.toFixed(d))
@@ -76,7 +74,7 @@
   function defaultState() {
     const d = BOOT.defaults
     return { curves: [{ kind: BOOT.defaultCurve.kind, attr: BOOT.defaultCurve.attribute }],
-             lat: d.lat, lon: d.lon, dt: d.dt, counts: d.counts, ha: false, dark: true,
+             lat: d.lat, lon: d.lon, dt: d.dt, ha: false, dark: true,
              title: "", titleX: null, titleY: null, titleSize: null, extra: {} }
   }
 
@@ -93,7 +91,7 @@
         for (const attr of (Array.isArray(attrs) ? attrs : [])) S.curves.push({ kind, attr: String(attr) })
       }
     }
-    for (const k of ["lat", "lon", "dt", "counts", "titleX", "titleY", "titleSize"]) {
+    for (const k of ["lat", "lon", "dt", "titleX", "titleY", "titleSize"]) {
       const v = num(q.get(k)); if (v !== null) S[k] = v
     }
     S.ha = (q.get("ha") || "").toLowerCase() === "true" || q.get("ha") === "1"
@@ -113,7 +111,6 @@
     q.set("models", JSON.stringify(models))
     q.set("lat", trim(S.lat, 6)); q.set("lon", trim(S.lon, 6))
     if (Math.round(S.dt) !== BOOT.defaults.dt) q.set("dt", String(Math.round(S.dt)))
-    if (Math.round(S.counts) !== BOOT.defaults.counts) q.set("counts", String(Math.round(S.counts)))
     if (S.ha) q.set("ha", "true")
     if (!S.dark) q.set("dark_mode", "false")
     if (S.title) q.set("title", S.title)
@@ -137,7 +134,7 @@
   function renderControls(S, skipFocused) {
     const set = (id, v) => { const el = $(id); if (skipFocused && el === document.activeElement) return
                              el.value = v === null || v === undefined ? "" : v }
-    set("lat", S.lat); set("lon", S.lon); set("counts", S.counts); set("title", S.title)
+    set("lat", S.lat); set("lon", S.lon); set("title", S.title)
     for (const k of OPTIONAL) set(k, S[k])
     ensureOption($("dt"), String(S.dt), `${S.dt} s`)
     set("dt", String(S.dt))
@@ -174,10 +171,9 @@
   }
 
   function readControls(S) {
-    const lat = num($("lat").value), lon = num($("lon").value), counts = num($("counts").value)
+    const lat = num($("lat").value), lon = num($("lon").value)
     if (lat !== null) S.lat = lat
     if (lon !== null) S.lon = lon
-    if (counts !== null) S.counts = counts
     const dt = parseInt($("dt").value, 10); if (Number.isFinite(dt)) S.dt = dt
     S.title = $("title").value
     for (const k of OPTIONAL) S[k] = num($(k).value)
@@ -203,7 +199,7 @@
   WRPreview.start({
     hook: "__graphPreview",
     pathRe: /\/graph\//,
-    controlIds: ["lat", "lon", "counts", "dt", "ha", "dark", "title", "titleX", "titleY", "titleSize"],
+    controlIds: ["lat", "lon", "dt", "ha", "dark", "title", "titleX", "titleY", "titleSize"],
     defaultState, fromUrl, toRelative, renderControls, readControls, wire,
   })
 })()

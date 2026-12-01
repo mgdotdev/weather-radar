@@ -30,7 +30,6 @@ are memoized in-process per worker. Refetched when a newer cycle appears.
 
 import os
 import re
-import bz2
 import math
 import time
 import logging
@@ -185,44 +184,11 @@ _CONVERTER_ARRAY = {"pm25": _aqi_from_pm25_array, "ozone": _aqi_from_ozone_array
 # At least 2 of the most recent 3 hours must be present, else NowCast is
 # undefined for that hour (we return None -> caller omits / falls back).
 
-def _nowcast_concentration(recent):
-    """`recent` = concentrations ordered MOST-RECENT first (len up to
-    NOWCAST_HOURS). None = missing hour. Returns the NowCast concentration, or
-    None if it can't be computed per the EPA data-sufficiency rule."""
-    vals = list(recent)[:NOWCAST_HOURS]
-    # Data sufficiency: need >=2 of the 3 most recent hours.
-    recent3 = [v for v in vals[:3] if v is not None and 0 <= v < 9999]
-    if len(recent3) < 2:
-        return None
-    present = [v for v in vals if v is not None and 0 <= v < 9999]
-    if len(present) < 2:
-        return None
-    cmax = max(present)
-    cmin = min(present)
-    if cmax <= 0:
-        return 0.0
-    w = 1.0 - (cmax - cmin) / cmax
-    if w < 0.5:
-        w = 0.5
-    num = 0.0
-    den = 0.0
-    for i, v in enumerate(vals):
-        if v is None or v < 0 or v >= 9999:
-            continue
-        wi = w ** i
-        num += wi * v
-        den += wi
-    if den <= 0:
-        return None
-    return num / den
-
-
 def _nowcast_matrix(conc, chunk=2048):
-    """Vectorized twin of _nowcast_concentration over a whole (hours, points)
-    concentration matrix: for every hour the NowCast of the trailing
-    NOWCAST_HOURS hours (hours before the series start don't exist), NaN where
-    the scalar returns None. Same EPA rules and the same k-ascending summation
-    order as the scalar loop. Points are processed in chunks to bound memory
+    """The EPA NowCast over a whole (hours, points) concentration matrix: for
+    every hour, the NowCast of the trailing NOWCAST_HOURS hours (hours before the
+    series start don't exist), NaN where it can't be computed (fewer than 2 of
+    the 3 most recent hours present). Summed in k-ascending order. Points are processed in chunks to bound memory
     (the window cube is hours x NOWCAST_HOURS x chunk)."""
     import numpy as np
     conc = np.asarray(conc, dtype=float)
@@ -270,7 +236,7 @@ def _latest_cycle():
     reachable."""
     import requests
     from .connection import noaa_user_agent
-    _ua = {"User-Agent": noaa_user_agent(warn=False)}  # NOMADS, not api.weather.gov
+    _ua = {"User-Agent": noaa_user_agent(warn=False)}  # NOMADS
     now = datetime.now(timezone.utc)
     for day_offset in (0, 1):
         day = (now - timedelta(days=day_offset)).strftime("%Y%m%d")
@@ -344,7 +310,7 @@ def _download_archive_grib(day, cyc, pollutant):
 def _is_fresh(path):
     """True if `path` exists and its stamped Expires (mtime) is still in the
     future — a single stat, no network. The writer stamps mtime=Expires on
-    download (cachewriter.ensure_binary), mirroring the NOAA JSON cache."""
+    download (cachewriter.ensure_binary)."""
     try:
         return os.path.getmtime(path) >= time.time()
     except OSError:
@@ -709,7 +675,7 @@ def _memo(key, compute, pin=None):
 def fit_area(area, pollutant="pm25"):
     """Resolve an area's AQI once into per-lattice-point CubicSplines over the
     hourly NAQFC series, so the stream can evaluate ANY instant (smooth
-    scrubbing), exactly like the NOAA observation model's per-gridpoint spline.
+    scrubbing), exactly like the NBM layers' per-point splines.
 
     `pollutant` may be a base id ("pm25", "ozone") or a NowCast variant
     ("pm25-nowcast", "ozone-nowcast"). For the raw variants each hour's

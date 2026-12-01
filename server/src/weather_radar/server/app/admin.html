@@ -59,9 +59,9 @@
     </nav>
     <h1>Hot-cache admin</h1>
     <div class="sub">
-      Designate app URLs to keep "hot". The scheduler refreshes their NOAA data
-      just before it expires, so navigating to a watched URL finds everything
-      already cached and current.
+      Designate app URLs to keep "hot". The server keeps each watched map's
+      forecast bundle and each watched graph's point series built and current,
+      so navigating to a watched URL finds everything already computed.
     </div>
 
     <div class="card">
@@ -74,8 +74,9 @@
       </div>
       <div class="hint">
         Map URLs (<code>/map/models/&hellip;</code>) and graph URLs
-        (<code>/graph/?lat&amp;lon</code>) are supported; the server resolves
-        each to the NOAA paths it depends on.
+        (<code>/graph/?lat&amp;lon</code>) are supported. A bundle is keyed by the
+        area (<code>lat</code>, <code>lon</code>, <code>width</code>,
+        <code>height</code>), so the URL you open must use the same area.
       </div>
       <div id="msg"></div>
     </div>
@@ -328,8 +329,6 @@
       }
       statsEl.innerHTML = list
         ? `<span>URLs: <b>${list.urls ? list.urls.length : 0}</b></span>`
-          + `<span>Paths tracked: <b>${list.paths ?? 0}</b></span>`
-          + `<span>Scheduled refreshes: <b>${list.scheduled ?? 0}</b></span>`
         : ""
     }
 
@@ -349,7 +348,7 @@
       $("addBtn").disabled = true
       try {
         const res = await api("POST", { url })
-        setMsg(`Added — tracking ${res.paths} NOAA path(s).`, "ok")
+        setMsg("Added.", "ok")
         urlEl.value = ""
         await refresh()
       } catch (e) {

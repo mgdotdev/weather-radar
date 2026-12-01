@@ -114,9 +114,8 @@
     // Accumulation attributes are cumulative storm totals; the daily figure is
     // the INCREMENT gained that day. Temperature-like fields show a daily
     // HIGH/LOW. Everything else shows the daily MEAN (and peak).
-    const ACCUM_ATTRS = new Set(["quantitative-precipitation", "snowfall-amount", "ice-accumulation"]);
-    const TEMP_ATTRS = new Set(["temperature", "dewpoint", "apparent-temperature",
-      "max-temperature", "min-temperature", "heat-index", "wind-chill"]);
+    const ACCUM_ATTRS = new Set(["quantitative-precipitation", "snowfall-amount"]);
+    const TEMP_ATTRS = new Set(["temperature", "dewpoint", "apparent-temperature"]);
     const isAccum = KIND === "accumulation" || ACCUM_ATTRS.has(ATTRIBUTE);
     const isTemp = TEMP_ATTRS.has(ATTRIBUTE);
 
@@ -136,7 +135,7 @@
       subtitle.textContent = `${locPart}${LAT.toFixed(4)}, ${LON.toFixed(4)}`;
 
       const url = `/api/models/${KIND}/params/${encodeURIComponent(ATTRIBUTE)}`
-        + `?lat=${LAT}&lon=${LON}&dt=3600&counts=-1`;
+        + `?lat=${LAT}&lon=${LON}&dt=3600`;
       let data;
       try {
         const res = await fetch(url);

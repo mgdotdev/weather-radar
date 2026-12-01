@@ -30,8 +30,7 @@ a worker writes inline only if the writer is unreachable.
 Freshness
 ---------
 Every layer is stamped with a data-version token (``meta.source_mtime``): the
-forecast-cycle id for NBM and AQI, a file mtime for NDFD, the gridpoint change
-markers for the JSON source. Layers of different tokens are never mixed — the
+forecast-cycle id for NBM and AQI. Layers of different tokens are never mixed — the
 store replaces an older generation when a newer one is written, and the reader
 only serves one generation (see bundlestore.usable_layers).
 """
@@ -73,39 +72,17 @@ def _bundle_dir(model, lat, lon, width, height, kind):
 
 # --- Data-version tokens ----------------------------------------------------
 
-def _area_source_mtime(area):
-    """Newest content-change-marker mtime across the area's gridpoints — the
-    freshness signal for the JSON gridpoints source. Returns 0.0 if nothing is
-    resolved yet."""
-    from weather_radar.lib.models.utils import source_mtime
-    newest = 0.0
-    try:
-        for gp in area.iter_gridpoints():
-            m = source_mtime(f"/gridpoints/{gp}")
-            if m and m > newest:
-                newest = m
-    except Exception:
-        pass
-    return newest
-
-
 def _source_token(model, kind):
     """The CURRENT data-version token for (model, kind), cheap enough for a
-    request path (no data resolution), or None if it can't be determined that
-    way (the JSON gridpoints source). Same scale as the token a layer is
-    stamped with, so equality means "built from the data we have now"."""
+    request path (no data resolution), or None if it can't be determined. Same
+    scale as the token a layer is stamped with, so equality means "built from the
+    data we have now"."""
     try:
         if kind == "aqi":
             from weather_radar.lib import aqi
             return aqi.disk_cycle_token(model) or None
-        from weather_radar.lib.models import weather_source
-        src = weather_source()
-        if src == "nbm":
-            from weather_radar.lib import nbm
-            return nbm.cycle_token(model) or None
-        if src == "ndfd":
-            from weather_radar.lib import ndfd
-            return ndfd.grid_mtime(model) or None
+        from weather_radar.lib import nbm
+        return nbm.cycle_token(model) or None
     except Exception:
         pass
     return None
@@ -172,7 +149,7 @@ def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
     `items` is [(epoch, payload)] with payload = framing.encode_frame(...) — the
     SAME bytes that were streamed, so a later read returns them unchanged.
     `token` is the data-version of the data they were computed from, read right
-    after the fit. Skipped when the token is unknown (the JSON source), when too
+    after the fit. Skipped when the token is unknown, when too
     few frames were computed to be worth a file, or on any error."""
     if token is None or len(items) < bundlestore.MIN_LAYER_FRAMES:
         return False
@@ -209,7 +186,7 @@ def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
 
 def _build_bundle_aqi(model, lat, lon, width, height, kind, dt):
     """Produce (header, frame_iterator) for an AQI bundle — the frames come
-    from the NAQFC per-gridpoint CubicSpline fit (aqi.fit_area_dense), evaluated
+    from the NAQFC per-point CubicSpline fit (aqi.fit_area_dense), evaluated
     over the whole forecast window every `dt` seconds, IDENTICAL to what
     /aqi/stream emits live. `model` is the pollutant (pm25|ozone)."""
     from weather_radar.lib.area import MapCoordinate, CoordinateArea
@@ -224,15 +201,10 @@ def _build_bundle_aqi(model, lat, lon, width, height, kind, dt):
     if end <= start:
         return None
 
-    tz = None
-    try:
-        tz = area.time_zone
-    except Exception:
-        pass
     # AQI range is the fixed display scale (mirrors the /aqi/range endpoint).
     rng = {"min": 0, "max": 300, "uom": "AQI",
            "start": datetime.fromtimestamp(start).isoformat(),
-           "end": datetime.fromtimestamp(end).isoformat(), "timeZone": tz}
+           "end": datetime.fromtimestamp(end).isoformat()}
     header = {
         "type": "range", "range": rng,
         # Grid header: fixed coords (once) + uom, so the bundle header is also
@@ -276,24 +248,17 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
                        model, int(width), int(height), header["meta"]["dt"], n)
         return dirpath
 
-    # --- NOAA / NDFD / NBM ensemble path ---
-    # All sources expose the same ensemble contract (value_range + per-point
-    # models with a `(start,end,center,f,units,expiry)` tuple), so the bundle
-    # math below is shared. They differ only in how the per-point models are
-    # enumerated: NOAA resolves WFO gridpoints (area.iter_gridpoints), the GRIB
-    # sources sample the area's lattice points from the grid (iter_points).
+    # --- NBM ensemble path ---
+    # The ensemble exposes value_range plus per-point models with a
+    # `(start,end,center,f,units,expiry)` tuple; the points are the area's lattice
+    # points, sampled from the grid (iter_points).
     from weather_radar.lib.area import MapCoordinate, CoordinateArea
     from weather_radar.lib.models.utils import BoundsError
-    from weather_radar.server.api.models import ENSEMBLE_KINDS
-    from weather_radar.lib.models import weather_source
-    from weather_radar.lib.models.accumulation import AccumulationEnsemble
+    from weather_radar.server.api.models import ensemble_class_for
 
-    # True for both GRIB grid sources (NDFD, NBM): iterate the ensemble's
-    # lattice points (no /points resolution).
-    is_grib = weather_source() in ("ndfd", "nbm")
     coord = MapCoordinate(lat, lon)
     area = CoordinateArea(coord, width, height)
-    ensemble_class = ENSEMBLE_KINDS().get(kind, AccumulationEnsemble)
+    ensemble_class = ensemble_class_for(kind)
     ensemble = ensemble_class(area, model)
 
     # Range (also yields the forecast window that anchors the frame grid).
@@ -305,11 +270,7 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
         end = int(datetime.fromisoformat(rng["end"]).timestamp())
     except Exception:
         return None
-    try:
-        rng = dict(rng)
-        rng["timeZone"] = area.time_zone
-    except Exception:
-        pass
+    rng = dict(rng)
 
     step = int(dt) if dt and int(dt) > 0 else 3600
     if end <= start:
@@ -318,38 +279,26 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
     models = []
     coords = []
     uom = ""
-    if is_grib:
-        # The ensemble fit the whole area already (value_range above); iterate
-        # its wrapped lattice-point models directly — no /points.
+    # The ensemble fit the whole area already (value_range above); iterate its
+    # wrapped lattice-point models directly.
+    try:
+        point_models = list(ensemble.iter_points())
+    except Exception:
+        point_models = []
+    for m in point_models:
         try:
-            point_models = list(ensemble.iter_points())
+            _st, _et, center, _f, units, _exp = m.model
         except Exception:
-            point_models = []
-        for m in point_models:
-            try:
-                _st, _et, center, _f, units, _exp = m.model
-            except Exception:
-                continue
-            models.append(m)
-            coords.append([center.lon, center.lat])  # [lon,lat]; see series_stream
-            uom = uom or units
-    else:
-        gridpoints = list(area.iter_gridpoints())
-        for gp in gridpoints:
-            try:
-                m = ensemble[gp]
-                _st, _et, center, _f, units, _exp = m.model
-            except Exception:
-                continue
-            models.append(m)
-            coords.append([center.lon, center.lat])  # [lon,lat]; see series_stream
-            uom = uom or units
+            continue
+        models.append(m)
+        coords.append([center.lon, center.lat])  # [lon,lat]; see series_stream
+        uom = uom or units
     if not models:
         return None
 
     # Version token read AFTER the models exist (so it describes the data they
     # were fit from).
-    token = _source_token(model, kind) if is_grib else _area_source_mtime(area)
+    token = _source_token(model, kind)
     header = {
         "type": "range",
         "range": rng,
@@ -364,13 +313,10 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
         },
     }
 
-    use_epoch = hasattr(models[0], "predict_epoch")
-    # All points of a frame in one numpy pass (None for the JSON source, whose
-    # models are evaluated one at a time below).
-    evaluate = None
-    if use_epoch:
-        from weather_radar.lib.models.ndfd_model import frame_evaluator
-        evaluate = frame_evaluator(models)
+    # All points of a frame in one numpy pass (None if these models can't be
+    # evaluated that way — they are then evaluated one at a time below).
+    from weather_radar.lib.models.nbm_model import frame_evaluator
+    evaluate = frame_evaluator(models)
 
     def frames():
         import numpy as np
@@ -384,12 +330,11 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
                 t += step
                 n += 1
                 continue
-            dtime = None if use_epoch else datetime.fromtimestamp(t)
             vals = []
             any_val = False
             for m in models:
                 try:
-                    y = m.predict_epoch(t) if use_epoch else m.predict(dtime, verbose=False)
+                    y = m.predict_epoch(t)
                 except BoundsError:
                     vals.append(None)   # fixed-length: null where out of horizon
                     continue
@@ -423,9 +368,9 @@ def _first_layer_with_range(layer_list):
 
 
 def read_bundle_range(model, lat, lon, width, height, kind):
-    """Return the bundle's stored `range` (min/max/uom/start/end/timeZone/extent)
+    """Return the bundle's stored `range` (min/max/uom/start/end/extent)
     if any current layer carries one, else None. Reads only layer headers —
-    cheap, no gridpoint resolution. Used by the prefetch/range endpoints so a
+    cheap, no grid load. Used by the prefetch/range endpoints so a
     watched url's color range + forecast window come WITHOUT the usual
     resolve/fetch (the frames then stream from the same bundle)."""
     dirpath = _bundle_dir(model, lat, lon, width, height, kind)
@@ -445,33 +390,21 @@ def read_bundle_range(model, lat, lon, width, height, kind):
             lats = [c[1] for c in coords]
             min_lon, max_lon = min(lons), max(lons)
             min_lat, max_lat = min(lats), max(lats)
-            # Clamp to the requested area rectangle (same as _field_extent) so a
-            # watched-url bundle's box matches the drawn box, not the snapped
-            # gridpoint-center cloud. Reconstruct the area from bundle meta.
+            # Clamp to the requested lattice rectangle (same as _field_extent) so
+            # a watched-url bundle's box matches the drawn box. Reconstruct the
+            # area from bundle meta.
             try:
                 from weather_radar.lib.area import MapCoordinate, CoordinateArea
-                from weather_radar.lib.models import weather_source
                 m = meta.get("meta") or {}
                 _area = CoordinateArea(MapCoordinate(m["lat"], m["lon"]),
                                        m["width"], m["height"])
-                # For `gridpoints`, clamp to the EXACT drawn rectangle so the
-                # box matches what the user drew (not the lattice-snapped
-                # bounds). Matches _field_extent in the api.models router.
-                _gp = weather_source() == "gridpoints"
-                rb = _area.requested_bounds if _gp else _area.bounds
+                rb = _area.bounds
                 min_lon = max(min_lon, rb["w"]); max_lon = min(max_lon, rb["e"])
                 min_lat = max(min_lat, rb["s"]); max_lat = min(max_lat, rb["n"])
             except Exception:
-                _gp = False
-            if _gp:
-                # No pad for gridpoints: the box is sized from this extent and
-                # the client re-intersects its padded raster with it, so the
-                # displayed box matches the drawn rectangle exactly.
-                pad_lon = 0.0 if (max_lon - min_lon) else 0.01
-                pad_lat = 0.0 if (max_lat - min_lat) else 0.01
-            else:
-                pad_lon = (max_lon - min_lon) * 0.05 or 0.01
-                pad_lat = (max_lat - min_lat) * 0.05 or 0.01
+                pass
+            pad_lon = (max_lon - min_lon) * 0.05 or 0.01
+            pad_lat = (max_lat - min_lat) * 0.05 or 0.01
             rng = dict(rng)
             rng["extent"] = {
                 "w": min_lon - pad_lon, "e": max_lon + pad_lon,
@@ -480,50 +413,7 @@ def read_bundle_range(model, lat, lon, width, height, kind):
     return rng
 
 
-def serve_bundle_epochs(model, lat, lon, width, height, kind, epochs,
-                        covered, emit_header=False):
-    """Yield the bundle's BINARY records for exactly the requested `epochs` (an
-    iterable of int epochs), in ascending time order. Each epoch found is added
-    to `covered`. Yields nothing if no bundle exists for these params.
-
-    The wanted epochs are looked up across ALL of the bundle's current layers
-    and merged: with layers holding t=0,30,60 / t=10,20,40 / t=5,15,25,35 a
-    dt=5 request takes 0 from layer 1, 5 from layer 3, 10 from layer 2, and so
-    on — and an epoch no layer holds is simply not covered (the caller computes
-    it live).
-
-    BINARY SIDECAR (see weather_radar.lib.framing): when `emit_header=True`, the
-    FIRST yielded record is the grid header (reconstructed from the first
-    layer's header — uom/coords/enc/scale/offset), so the client can key the
-    stream's binary frames to it. The header is emitted lazily, right before
-    the first matching frame, so a totally-missed request yields nothing
-    (letting the live path emit its own header). Frames are the stored binary
-    records, unchanged — their encoding is identical to the live path's.
-
-    CHEAP + bounded memory: de-frames record-by-record; NO gridpoint resolution."""
-    dirpath = _bundle_dir(model, lat, lon, width, height, kind)
-    wanted = {int(e) for e in epochs}
-    if not wanted:
-        return
-    ls = bundlestore.usable_layers(dirpath, _source_token(model, kind))
-    if not ls:
-        return
-    meta = ls[0][2]
-    grid_header_rec = None
-    if emit_header:
-        grid_header_rec = framing.record(framing.encode_header(
-            meta.get("uom", ""), meta.get("coords", []),
-            meta.get("scale", 10.0), meta.get("offset", 0.0),
-            meta.get("sentinel", framing.SENTINEL)))
-    for epoch, payload in bundlestore.merged_frames(ls, wanted):
-        covered.add(epoch)
-        if grid_header_rec is not None:
-            yield grid_header_rec
-            grid_header_rec = None  # once
-        yield framing.record(payload)
-
-
-# --- URL -> bundle params, and the single-instance background builder --------
+# --- Serving stored frames --------------------------------------------------
 
 class BundleFeed:
     """Stored frames for one request, handed out in TIME order so a stream can
@@ -588,7 +478,7 @@ _builder_lock = threading.Lock()
 def _params_for_url(url):
     """Resolve a watched map URL to bundle params, or None if it isn't a
     bundleable map-model URL. Mirrors the map route: model key -> (kind,
-    attribute) via the server catalog; the NOAA attribute (not the dropdown
+    attribute) via the server catalog; the attribute (not the dropdown
     key) is what the ensemble reads, so bundles key on it consistently with
     the live series endpoint. `dt` is returned for the builder (the step the
     first layer is built at) but is not part of the bundle's identity."""
@@ -620,7 +510,7 @@ def _params_for_url(url):
 
     profile = _profile(model_key) or {**DEFAULT_PROFILE, "attribute": model_key}
     return {
-        "model": profile["attribute"],  # NOAA attribute the ensemble reads
+        "model": profile["attribute"],  # the attribute the ensemble reads
         "kind": profile["kind"],
         "lat": lat, "lon": lon, "width": width, "height": height, "dt": dt,
     }
@@ -628,9 +518,9 @@ def _params_for_url(url):
 
 def _bundle_is_fresh(model, lat, lon, width, height, kind):
     """Builder-side freshness check: True if the bundle has a layer built from
-    the data we have NOW. Cheap (a directory listing + a token read), but may
-    resolve data for the JSON source, so this is for the BACKGROUND builder
-    only — never a request path."""
+    the data we have NOW. Cheap (a directory listing + a token read), but it may
+    touch the grid, so this is for the BACKGROUND builder only — never a request
+    path."""
     dirpath = _bundle_dir(model, lat, lon, width, height, kind)
     ls = bundlestore.layers(dirpath)
     if not ls:
@@ -644,12 +534,9 @@ def _bundle_is_fresh(model, lat, lon, width, height, kind):
             base, _nowcast = aqi._parse_pollutant(model)
             aqi.ensure_grid(base)
         token = _source_token(model, kind)
-        if token is not None:
-            return any(abs(t - token) < bundlestore.TOKEN_EPS for t in toks)
-        # JSON gridpoints: stale once any gridpoint changed after the build.
-        from weather_radar.lib.area import MapCoordinate, CoordinateArea
-        area = CoordinateArea(MapCoordinate(lat, lon), width, height)
-        return bool(toks) and _area_source_mtime(area) <= max(toks) + 1e-6
+        if token is None:
+            return True    # can't tell what's current: keep what we have, don't rebuild in a loop
+        return any(abs(t - token) < bundlestore.TOKEN_EPS for t in toks)
     except Exception:
         # Can't evaluate -> treat as fresh so we don't rebuild in a tight loop.
         return True
@@ -671,12 +558,20 @@ def build_for_url(url):
     return b is not None
 
 
+_hotcache_down = set()          # non-empty while the last pass found the hot cache unavailable
+
+
 def _build_pass():
     """Build/refresh bundles for every currently-watched URL."""
     from weather_radar.lib import hotcache
     try:
         watched = hotcache.list_watched()
-    except hotcache.SchedulerUnavailable:
+        _hotcache_down.clear()
+    except hotcache.HotCacheUnavailable as e:
+        if not _hotcache_down:          # say so once per outage, not every minute
+            _hotcache_down.add(True)
+            logger.warning("bundle builder: the hot cache (cache writer) is unavailable (%s); "
+                           "watched bundles will not be refreshed until it is back", e.__cause__ or "no writer")
         return
     except Exception:
         logger.warning("bundle builder: failed to list watched URLs", exc_info=True)

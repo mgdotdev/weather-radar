@@ -36,8 +36,8 @@ def add_to_hotcache(body: _WatchBody):
         raise HTTPException(status_code=400, detail="url is required")
     try:
         result = hotcache.watch(url)
-    except hotcache.SchedulerUnavailable:
-        raise HTTPException(status_code=503, detail="hot-cache scheduler unavailable")
+    except hotcache.HotCacheUnavailable:
+        raise HTTPException(status_code=503, detail="hot-cache unavailable")
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("error", "could not watch url"))
     return result

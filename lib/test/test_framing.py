@@ -36,7 +36,7 @@ class TestFrame:
     def test_frame_roundtrip_with_null(self):
         scale, offset = 10.0, 0.0
         payload = F.encode_frame(1700000000, [12.3, None, -5.0], scale, offset)
-        assert len(payload) == F.frame_payload_len(3)
+        assert len(payload) == 8 + 3 * 2          # [8-byte epoch][3 x int16]
         epoch, vals = self._decode(payload, scale, offset)
         assert epoch == 1700000000
         assert vals[0] == 12.3

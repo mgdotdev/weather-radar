@@ -18,7 +18,6 @@ from weather_radar.lib.models.utils import BoundsError
 class _StubArea:
     def __init__(self, n=3):
         self._n = n
-        self.time_zone = "America/Los_Angeles"
 
     @property
     def map_coordinates(self):
@@ -318,16 +317,31 @@ class TestEnsemble:
         assert captured.get("accumulate") is True
 
 
-class TestSourceSelection:
-    def test_nbm_selected(self, monkeypatch):
-        from weather_radar.lib.models import weather_source, ensemble_kinds
+class TestEnsembleKinds:
+    def test_kinds_are_the_nbm_ensembles(self):
+        from weather_radar.lib.models import ensemble_kinds
         from weather_radar.lib.models.nbm_model import (
             NBMObservationEnsemble, NBMAccumulationEnsemble)
-        monkeypatch.setenv("WR_WEATHER_SOURCE", "nbm")
-        assert weather_source() == "nbm"
         kinds = ensemble_kinds()
         assert kinds["observation"] is NBMObservationEnsemble
         assert kinds["accumulation"] is NBMAccumulationEnsemble
+
+    def test_the_removed_sources_are_really_gone(self, monkeypatch):
+        """WR_WEATHER_SOURCE no longer selects anything: gridpoints/ndfd cannot be turned back on."""
+        import importlib
+        from weather_radar.lib import models
+        from weather_radar.lib.models.nbm_model import NBMObservationEnsemble
+        for src in ("gridpoints", "ndfd", "nbm"):
+            monkeypatch.setenv("WR_WEATHER_SOURCE", src)
+            assert models.ensemble_kinds()["observation"] is NBMObservationEnsemble
+        assert not hasattr(models, "weather_source")
+        for gone in ("weather_radar.lib.ndfd", "weather_radar.lib.models.ndfd_model",
+                     "weather_radar.lib.models.observation", "weather_radar.lib.models.accumulation"):
+            try:
+                importlib.import_module(gone)
+            except ImportError:
+                continue
+            raise AssertionError(f"{gone} should not exist")
 
 
 class TestLoadGridIndexBuiltOnce:
@@ -374,7 +388,6 @@ class _BoxArea:
     lat/lon lattice)."""
     def __init__(self, s, n, w, e):
         self.requested_bounds = {"s": s, "n": n, "w": w, "e": e}
-        self.time_zone = None
 
     @property
     def map_coordinates(self):

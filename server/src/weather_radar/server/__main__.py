@@ -7,22 +7,21 @@ import multiprocessing
 from fastapi import FastAPI
 from uvicorn import run
 
-from weather_radar.lib import cachewriter, hotcache
+from weather_radar.lib import cachewriter
 
 from . import api, app
 
 logger = logging.getLogger()
 
 # Guards against the uvicorn workers each spawning background processes: only
-# the worker that wins this file lock spawns the single cache-writer and
-# hot-cache scheduler. The lock fd is kept open for the life of the process
+# the worker that wins this file lock spawns the single cache-writer (which also
+# holds the hot-cache watch list). The lock fd is kept open for the life of the process
 # (releasing it on exit lets a future restart re-elect a spawner).
 _LEADER_LOCK_PATH = os.path.join(
     os.environ.get("CACHE_DIR", "/tmp"), "weather-radar-cachewriter.lock"
 )
 _leader_lock_fd = None
 _cache_writer_proc = None
-_hotcache_proc = None
 
 
 def _try_become_writer_spawner():
@@ -47,10 +46,37 @@ def _port_open(host, port, timeout=0.25):
         return False
 
 
+def _writer_is_current():
+    """True if the writer already listening is running the same code as this server."""
+    try:
+        return cachewriter.writer_fingerprint() == cachewriter.source_fingerprint()
+    except Exception:
+        return False        # unreachable, or too old to report a fingerprint
+
+
+def _stop_stale_writer(wait=10.0):
+    """Ask the listening writer to exit and wait for its port to free up. Returns True
+    once it is gone (False if it would not stop, in which case the caller keeps using
+    it — degraded, but no worse than before)."""
+    import time
+    try:
+        cachewriter.stop_writer()
+    except Exception:
+        logger.warning("could not ask the stale cache writer to stop", exc_info=True)
+        return False
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if not _port_open(cachewriter.CACHE_WRITER_HOST, cachewriter.CACHE_WRITER_PORT):
+            return True
+        time.sleep(0.1)
+    logger.warning("the stale cache writer did not exit within %.0fs", wait)
+    return False
+
+
 def _start_background_processes():
-    """Spawn the single cache-writer AND hot-cache scheduler processes (once
-    across all workers) and wait until their manager servers are accepting
-    connections. Workers that don't win the spawner lock connect to them
+    """Spawn the single cache-writer process (once across all workers; it also
+    holds the hot-cache watch list) and wait until its manager server is
+    accepting connections. Workers that don't win the spawner lock connect to them
     lazily on first use.
 
     Tolerant of an already-running manager (e.g. a stale process after a
@@ -58,13 +84,19 @@ def _start_background_processes():
     open, we skip spawning and let workers connect to the existing server,
     avoiding an 'address already in use' crash.
     """
-    global _cache_writer_proc, _hotcache_proc
+    global _cache_writer_proc
     if not _try_become_writer_spawner():
         logger.warning("background process spawn skipped (another worker owns it)")
         return False
 
-    # 1. Cache writer (owns disk writes).
-    if _port_open(cachewriter.CACHE_WRITER_HOST, cachewriter.CACHE_WRITER_PORT):
+    # Cache writer (owns disk writes, and the hot-cache watch list). An already-listening
+    # writer is reused only if it is running THIS code: one left over from an older
+    # deploy or a hot reload lacks newer operations, so it is stopped and replaced.
+    listening = _port_open(cachewriter.CACHE_WRITER_HOST, cachewriter.CACHE_WRITER_PORT)
+    if listening and not _writer_is_current():
+        logger.warning("a cache writer from older code is listening; replacing it")
+        listening = not _stop_stale_writer()
+    if listening:
         logger.warning("cache writer already listening; reusing it")
     else:
         writer_ready = multiprocessing.Event()
@@ -79,22 +111,6 @@ def _start_background_processes():
         _cache_writer_proc = writer
         logger.warning("cache writer process started (pid=%s)", writer.pid)
 
-    # 2. Hot-cache scheduler (read-only client of the writer; keeps watched
-    #    URLs warm by refreshing paths just before they expire).
-    if _port_open(hotcache.SCHED_HOST, hotcache.SCHED_PORT):
-        logger.warning("hotcache scheduler already listening; reusing it")
-    else:
-        sched_ready = multiprocessing.Event()
-        sched = multiprocessing.Process(
-            target=hotcache.run_scheduler,
-            args=(sched_ready,),
-            name="hotcache-scheduler",
-            daemon=True,
-        )
-        sched.start()
-        sched_ready.wait(timeout=10)
-        _hotcache_proc = sched
-        logger.warning("hotcache scheduler process started (pid=%s)", sched.pid)
     # This worker won the leader lock (whether or not it had to spawn fresh
     # processes vs. reuse existing ones).
     return True
@@ -139,8 +155,8 @@ def server():
     @server.on_event("startup")
     def _startup():
         # Each uvicorn worker runs this; the file lock ensures exactly one
-        # (the "leader") actually spawns the background processes (writer +
-        # scheduler). The leader ALSO runs the single-instance bundle builder,
+        # (the "leader") actually spawns the background cache-writer process (which also holds
+        # the hot-cache watch list). The leader ALSO runs the single-instance bundle builder,
         # which precomputes watched URLs' animation bundles to disk — built
         # once, shared to all workers via the filesystem (no per-worker work).
         is_leader = _start_background_processes()

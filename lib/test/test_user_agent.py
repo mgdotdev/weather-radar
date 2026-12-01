@@ -1,7 +1,7 @@
 """Tests for the NOAA User-Agent builder (connection.noaa_user_agent).
 
-api.weather.gov blocks requests without a User-Agent and asks that it identify
-the application and include a contact. The UA is built from env so a
+NOAA asks that a client's User-Agent identify the application and include a
+contact. The UA is built from env so a
 self-hosted deployment sets its own contact; these verify the precedence.
 """
 import importlib

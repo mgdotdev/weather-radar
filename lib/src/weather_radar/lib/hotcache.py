@@ -1,63 +1,33 @@
-"""Hot-cache scheduler process.
+"""Hot-cache watch list.
 
-Keeps a set of "watched" app URLs warm by proactively refreshing their NOAA
-cache files just before they expire, so navigating to a watched URL finds
-everything already cached and current (not a shortened/stale forecast).
+The set of "watched" app URLs (maps and graphs) that should always open instantly.
+The background builder (server/bundle.py) reads this list and keeps each watched
+map's bundle and each watched graph's point series built and current, so
+navigating to a watched URL finds everything already computed.
 
-Architecture
-------------
-* Runs as its OWN process — a read-only client of the cache-writer, exactly
-  like a web worker. It never writes cache files itself; it enqueues
-  ``ensure(paths)`` jobs on the writer, which refetches only expired/missing
-  paths (its freshness check) and atomically publishes them.
-* State is an expiry min-heap of ``(expiry_ts, path)`` plus a
-  ``url -> set(paths)`` map, guarded by a Condition. The loop sleeps until the
-  soonest expiry (minus a lead time); dynamic ``watch``/``unwatch`` calls push
-  into the heap and notify the Condition so a sleeping loop re-evaluates
-  immediately and new entries slot into the schedule in order.
-* The watched-URL list is persisted to JSON under CACHE_DIR so it survives
-  restarts.
-* Admin control (watch/unwatch/list) is exposed via its own BaseManager server
-  on a separate port; web workers connect as clients.
+The list itself is held by the cache-writer process (lib/cachewriter.py), which
+owns every cache file, including the JSON file the list is persisted to
+(`WATCHLIST_PATH`, under CACHE_DIR, so it survives restarts). This module is the
+list's logic (`WatchList`) plus the client functions the web workers call; those
+go through the writer and raise `HotCacheUnavailable` when it can't be reached.
 
-Standard library only (plus the existing cachewriter client for the writer).
+Standard library only.
 """
 
 import os
 import json
-import time
-import heapq
 import logging
 import threading
-from datetime import datetime
-from multiprocessing.managers import BaseManager
-
-from . import cachewriter
-
 
 logger = logging.getLogger(__name__)
-
-SCHED_HOST = os.environ.get("HOTCACHE_HOST", "127.0.0.1")
-SCHED_PORT = int(os.environ.get("HOTCACHE_PORT", "8138"))
-SCHED_AUTHKEY = os.environ.get(
-    "HOTCACHE_AUTHKEY", "weather-radar-hotcache"
-).encode()
-
-# Refresh this many seconds BEFORE a file's Expires, so a watched URL is never
-# momentarily stale when a user hits it.
-LEAD_SECONDS = int(os.environ.get("HOTCACHE_LEAD_SECONDS", "120"))
-
-# Floor on how long to sleep between wakeups even if nothing is due, so a burst
-# of past-due entries doesn't spin.
-MIN_SLEEP = 1.0
-# Cap on sleep so we re-check periodically even if the heap is empty.
-MAX_SLEEP = 300.0
 
 CACHE_ROOT = os.environ.get("CACHE_DIR", "/tmp")
 WATCHLIST_PATH = os.path.join(CACHE_ROOT, "weather-radar-hotcache-urls.json")
 
 
-# --- URL -> NOAA paths -------------------------------------------------------
+class HotCacheUnavailable(Exception):
+    """The cache-writer process (which holds the watch list) can't be reached."""
+
 
 def normalize_watch_url(url):
     """Strip auth/credential params (currently `token`) from a watched URL so
@@ -73,306 +43,93 @@ def normalize_watch_url(url):
                        urlencode(kept), parts.fragment))
 
 
-def paths_for_url(url):
-    """Resolve an app URL to the set of NOAA API paths its cache depends on.
-
-    Supports the map URL (/map/models/{model}/?lat&lon&width&height) and the
-    graph URL (/graph/?lat&lon). Returns a list of paths like
-    "/points/..." and "/gridpoints/WFO/x,y". Resolving gridpoints may enqueue
-    /points fetches via the writer (that's fine — it warms them).
-
-    SOURCE-AWARE: these /points + /gridpoints paths are the api.weather.gov
-    JSON gridpoints source ONLY. Under the GRIB-backed sources (ndfd/nbm) and
-    the NAQFC AQI path, the cache isn't keyed on these NOAA JSON paths at all —
-    warming them would just emit useless /gridpoints fetches for a source the
-    app isn't reading (the bug where WR_WEATHER_SOURCE=nbm still made
-    /gridpoints calls). For those sources we return NO paths here; warming is
-    instead handled by the bundle builder (server.bundle._build_pass ->
-    build_for_url), which is already source-aware and fits/warms each watched
-    URL's area through the correct ensemble (NDFD/NBM GRIB or NAQFC GRIB).
-    """
-    try:
-        from .models import weather_source
-        if weather_source() != "gridpoints":
-            # Non-gridpoints source: nothing to warm via the NOAA JSON path.
-            # The bundle builder warms these URLs for the active source.
-            return []
-    except Exception:
-        # If the source can't be determined, fall through to the default
-        # gridpoints behavior (the historical default source).
-        pass
-
+def _check_url(url):
+    """A watched URL must say WHERE: it needs numeric lat and lon."""
     from urllib.parse import urlparse, parse_qs
-    # Import here to avoid importing scipy-adjacent modules at process start.
-    from .area import CoordinateArea, MapCoordinate
-
     q = parse_qs(urlparse(url).query)
-
-    def _num(name, default=None):
-        vals = q.get(name)
-        if not vals:
-            return default
+    for name in ("lat", "lon"):
         try:
-            return float(vals[0])
-        except (TypeError, ValueError):
-            return default
-
-    lat = _num("lat")
-    lon = _num("lon")
-    if lat is None or lon is None:
-        raise ValueError(f"URL missing lat/lon: {url}")
-    width = _num("width", 1.0)
-    height = _num("height", 1.0)
-
-    area = CoordinateArea(MapCoordinate(lat, lon), width, height)
-    paths = [f"/points/{c}" for c in area.map_coordinates]
-    paths += [f"/gridpoints/{gp}" for gp in area.gridpoints]
-    # De-dupe while preserving order.
-    seen = set()
-    unique = []
-    for p in paths:
-        if p not in seen:
-            seen.add(p)
-            unique.append(p)
-    return unique
+            float(q[name][0])
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise ValueError(f"URL missing lat/lon: {url}")
 
 
-# --- cache-file expiry -------------------------------------------------------
+# --- Watch list --------------------------------------------------------------
 
-def _cache_file_for(path):
-    from urllib.parse import urljoin, urlparse
-    base = os.environ.get("NOAA_BASE_URL", "https://api.weather.gov")
-    url = urljoin(base + "/", path.lstrip("/"))
-    parse = urlparse(url)
-    return os.path.join(CACHE_ROOT, parse.netloc, parse.path[1:], "data.json")
-
-
-def expiry_of(path):
-    """Return the UNIX timestamp when `path`'s cache file expires. A missing
-    or unreadable/undated file returns 0.0 (i.e. due for refresh now)."""
-    cache_file = _cache_file_for(path)
-    try:
-        with open(cache_file, "r") as f:
-            body = json.loads(f.read())
-        exp = datetime.strptime(
-            body["headers"]["Expires"], "%a, %d %b %Y %H:%M:%S %Z"
-        )
-        return exp.timestamp()
-    except Exception:
-        return 0.0
-
-
-# --- Scheduler ---------------------------------------------------------------
-
-class _Scheduler:
+class WatchList:
     def __init__(self):
-        self._cond = threading.Condition()
-        self._heap = []                 # (expiry_ts, path)
-        self._url_paths = {}            # url -> set(paths)
-        self._stop = False
+        self._lock = threading.Lock()
+        self._urls = set()
 
     # ---- public (manager) API ----
     def watch(self, url):
-        """Start keeping `url` hot. Resolves its paths, schedules each by
-        expiry, persists the watch-list, and wakes the loop. The url is
-        normalized (token stripped) so the watch-list stays token-agnostic."""
+        """Start keeping `url` hot. The url is normalized (token stripped) so the
+        persisted list never holds a secret and two requests differing only by
+        their token are the SAME watched url."""
         url = normalize_watch_url(url)
         try:
-            paths = paths_for_url(url)
-        except Exception as e:
-            logger.warning("hotcache: cannot resolve %s: %s", url, e)
+            _check_url(url)
+        except ValueError as e:
+            logger.warning("hotcache: cannot watch %s: %s", url, e)
             return json.dumps({"ok": False, "error": str(e)})
-        with self._cond:
-            self._url_paths[url] = set(paths)
-            now = time.time()
-            for p in paths:
-                heapq.heappush(self._heap, (expiry_of(p) or now, p))
+        with self._lock:
+            self._urls.add(url)
             self._persist_locked()
-            self._cond.notify()
-        logger.warning("hotcache: watching %s (%d paths)", url, len(paths))
-        return json.dumps({"ok": True, "paths": len(paths)})
+        logger.warning("hotcache: watching %s", url)
+        return json.dumps({"ok": True})
 
     def unwatch(self, url):
         url = normalize_watch_url(url)
-        with self._cond:
-            paths = self._url_paths.pop(url, None)
-            existed = paths is not None
-            # Heap entries for now-orphaned paths are dropped lazily when popped
-            # (see loop), so no need to rebuild the heap here.
+        with self._lock:
+            existed = url in self._urls
+            self._urls.discard(url)
             self._persist_locked()
-            self._cond.notify()
         return json.dumps({"ok": existed})
 
     def list_watched(self):
-        with self._cond:
-            return json.dumps({
-                "urls": sorted(self._url_paths.keys()),
-                "paths": sum(len(v) for v in self._url_paths.values()),
-                "scheduled": len(self._heap),
-            })
+        with self._lock:
+            return json.dumps({"urls": sorted(self._urls)})
 
     # ---- internals ----
-    def _is_watched_path(self, path):
-        for paths in self._url_paths.values():
-            if path in paths:
-                return True
-        return False
-
     def _persist_locked(self):
         try:
             tmp = WATCHLIST_PATH + ".tmp"
             with open(tmp, "w") as f:
-                json.dump(sorted(self._url_paths.keys()), f)
+                json.dump(sorted(self._urls), f)
             os.replace(tmp, WATCHLIST_PATH)
         except Exception:
             logger.warning("hotcache: failed to persist watch-list", exc_info=True)
 
-    def _load_persisted(self):
+    def load_persisted(self):
         try:
             with open(WATCHLIST_PATH, "r") as f:
                 urls = json.load(f)
         except Exception:
             return
+        if not isinstance(urls, list):
+            return                      # valid JSON, but not a list of urls: ignore it
         for url in urls:
-            self.watch(url)
-
-    def run(self):
-        logger.warning("hotcache scheduler started")
-        self._load_persisted()
-        while True:
-            due_paths = []
-            with self._cond:
-                if self._stop:
-                    return
-                now = time.time()
-                # Pop everything whose (expiry - lead) has arrived.
-                while self._heap and self._heap[0][0] - LEAD_SECONDS <= now:
-                    _exp, path = heapq.heappop(self._heap)
-                    if self._is_watched_path(path):
-                        due_paths.append(path)
-                    # else: orphaned by unwatch -> drop silently.
-
-                if not due_paths:
-                    # Sleep until the next entry's lead time, bounded.
-                    if self._heap:
-                        wait = self._heap[0][0] - LEAD_SECONDS - now
-                    else:
-                        wait = MAX_SLEEP
-                    wait = max(MIN_SLEEP, min(wait, MAX_SLEEP))
-                    self._cond.wait(timeout=wait)
-                    continue
-
-            # Outside the lock: ask the writer to refresh the due paths. The
-            # writer only refetches those actually expired/missing. De-dupe.
-            due_paths = list(dict.fromkeys(due_paths))
-            try:
-                cachewriter.ensure(due_paths)
-            except Exception:
-                logger.warning("hotcache: writer unavailable; will retry", exc_info=True)
-                # Re-schedule shortly so we try again.
-                with self._cond:
-                    retry_at = time.time() + 30
-                    for p in due_paths:
-                        if self._is_watched_path(p):
-                            heapq.heappush(self._heap, (retry_at + LEAD_SECONDS, p))
-                    self._cond.wait(timeout=5)
-                continue
-
-            # Reschedule each refreshed path by its NEW expiry.
-            with self._cond:
-                now = time.time()
-                for p in due_paths:
-                    if not self._is_watched_path(p):
-                        continue
-                    new_exp = expiry_of(p)
-                    if not new_exp:
-                        # Still missing (e.g. NOAA error): retry soon.
-                        new_exp = now + 60 + LEAD_SECONDS
-                    heapq.heappush(self._heap, (new_exp, p))
+            if isinstance(url, str):
+                self.watch(url)
 
 
-# --- Manager wiring ----------------------------------------------------------
+# --- Client side (used by the admin API, the builder and the web workers) ------
 
-class _HotCacheManager(BaseManager):
-    pass
-
-
-def run_scheduler(ready_event=None):
-    """Entry point for the scheduler process."""
-    sched = _Scheduler()
-
-    _HotCacheManager.register("watch", callable=sched.watch)
-    _HotCacheManager.register("unwatch", callable=sched.unwatch)
-    _HotCacheManager.register("list_watched", callable=sched.list_watched)
-
-    mgr = _HotCacheManager(address=(SCHED_HOST, SCHED_PORT), authkey=SCHED_AUTHKEY)
-    server = mgr.get_server()
-    logger.warning("hotcache manager listening on %s:%s", SCHED_HOST, SCHED_PORT)
-
-    # Run the scheduler loop in a background thread; serve the manager in the
-    # foreground.
-    t = threading.Thread(target=sched.run, daemon=True)
-    t.start()
-    if ready_event is not None:
-        ready_event.set()
-    server.serve_forever()
-
-
-# --- Client side (used by the admin API in web workers) ----------------------
-
-_client = None
-_client_failed = False
-_client_lock = threading.Lock()
-
-
-class _HotCacheClient(BaseManager):
-    pass
-
-
-_HotCacheClient.register("watch")
-_HotCacheClient.register("unwatch")
-_HotCacheClient.register("list_watched")
-
-
-class SchedulerUnavailable(Exception):
-    pass
-
-
-def _get_client():
-    global _client, _client_failed
-    if _client is not None:
-        return _client
-    if _client_failed:
-        raise SchedulerUnavailable()
-    with _client_lock:
-        if _client is not None:
-            return _client
-        if _client_failed:
-            raise SchedulerUnavailable()
-        c = _HotCacheClient(address=(SCHED_HOST, SCHED_PORT), authkey=SCHED_AUTHKEY)
-        try:
-            c.connect()
-        except Exception as e:
-            _client_failed = True
-            raise SchedulerUnavailable() from e
-        _client = c
-        return _client
-
-
-def _value(proxy):
+def _call(name, *args):
+    from . import cachewriter
     try:
-        return proxy._getvalue()
-    except AttributeError:
-        return proxy
+        return getattr(cachewriter, name)(*args)
+    except cachewriter.WriterUnavailable as e:
+        raise HotCacheUnavailable() from e
 
 
 def watch(url):
-    return json.loads(_value(_get_client().watch(url)))
+    return _call("watch", url)
 
 
 def unwatch(url):
-    return json.loads(_value(_get_client().unwatch(url)))
+    return _call("unwatch", url)
 
 
 def list_watched():
-    return json.loads(_value(_get_client().list_watched()))
+    return _call("list_watched")

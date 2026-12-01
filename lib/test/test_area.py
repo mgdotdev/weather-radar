@@ -2,22 +2,27 @@ from weather_radar.lib.area import MapCoordinate, CoordinateArea
 
 
 class TestCoordinates:
-    def test_gridpoints(self):
+    def test_an_area_samples_a_lattice_of_points(self):
         coord = MapCoordinate(lat=47.6763, lon=-116.7798)
         area = CoordinateArea(coord, 10, 7)
-        assert area.gridpoints
+        assert len(list(area.map_coordinates)) > 1
 
-    def test_gridpoint_of_one(self):
-        # A minimal area is bumped up to one SAMPLE_STEP_KM cell and then
-        # sampled on the fixed global lattice. Because the lattice bounds use
-        # floor/ceil to fully cover the area's edges, a tiny area can straddle
-        # several adjacent lattice cells, and samples near a NOAA gridpoint
-        # boundary may resolve to distinct gridpoints. So the result is a
-        # SMALL set, not exactly 1 — the point is that it stays bounded, and
-        # that overlapping areas reuse each other's cached /points lookups.
+    def test_a_tiny_area_stays_a_small_bounded_set(self):
+        # A minimal area is bumped up to one SAMPLE_STEP_KM cell and then sampled
+        # on the fixed global lattice. The lattice bounds use floor/ceil to fully
+        # cover the area's edges, so a tiny area can straddle a few adjacent
+        # lattice cells: a SMALL set, not exactly 1.
         coord = MapCoordinate(lat=47.6763, lon=-116.7798)
         area = CoordinateArea(coord, 1, 1)
-        assert 1 <= len(area.gridpoints) <= 16
+        assert 1 <= len(list(area.map_coordinates)) <= 16
+
+    def test_overlapping_areas_sample_exactly_the_same_points(self):
+        """Lattice points are integer-index * step, so a cell has the identical coordinate for
+        every area that includes it — whatever the centre, size or zoom."""
+        a = {(c.lat, c.lon) for c in CoordinateArea(MapCoordinate(47.70, -116.80), 60, 40).map_coordinates}
+        b = {(c.lat, c.lon) for c in CoordinateArea(MapCoordinate(47.74, -116.74), 60, 40).map_coordinates}
+        assert len(a & b) > 100                      # exact float equality: the shared cells really are the same points
+        assert a != b                                # ...and the areas do differ
 
 
 class TestAreaAxes:
