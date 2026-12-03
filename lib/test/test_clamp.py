@@ -32,7 +32,8 @@ SIGNED = sorted(a for a, s in nbm.ELEMENTS.items() if not s["nonneg"])
 def test_the_table_says_what_it_should():
     assert {"snowfall-amount", "quantitative-precipitation", "wind-speed", "wind-gust", "relative-humidity",
             "sky-cover", "visibility"} <= set(NONNEG)
-    assert {"temperature", "dewpoint", "apparent-temperature"} == set(SIGNED)
+    # (the wind's east and north components are signed too: an easterly is below zero)
+    assert {"temperature", "dewpoint", "apparent-temperature", "wind-u", "wind-v"} == set(SIGNED)
 
 
 @pytest.mark.parametrize("attr", NONNEG)

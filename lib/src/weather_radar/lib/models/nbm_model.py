@@ -256,6 +256,108 @@ class NBMObservationEnsemble:
                 "start": start.isoformat(), "end": end.isoformat()}
 
 
+class NBMVectorEnsemble:
+    """A layer whose value at each point is a VECTOR (the wind): its east and north components, plus
+    any extra values carried with it (the gust speed), all fit at the same lattice points and served
+    through the contract the scalar ensembles use, so the stream, the bundles and the freshness checks
+    need nothing new.
+
+    `iter_points()` yields the N east models, then the N north models, then the N models of each extra,
+    in the same point order: a frame is k*N values ([u.., v.., gust.., gust spread..] for the wind) and
+    the header's coordinates are the lattice listed k times, so a consumer finds k from how often the
+    lattice repeats. The extras come all together or not at all (k=2): one missing altogether drops
+    them all, so a block's position always means the same thing. `value_range()` is of the vector's
+    MAGNITUDE (the wind speed)."""
+
+    def __init__(self, area, attribute):
+        from .. import nbm
+        self.area = area
+        self.attribute = attribute
+        self._parts = [NBMObservationEnsemble(area, c) for c in nbm.VECTORS.get(attribute, ())]
+        self._models = None
+        self._n = 0
+
+    @staticmethod
+    def _key(model):
+        c = model.model[2]
+        return (round(c.lat, 6), round(c.lon, 6))
+
+    def _ensure(self):
+        from .. import nbm
+        if self._models is not None:
+            return
+        self._models = []
+        self.components = 0
+        if len(self._parts) < nbm.VECTOR_REQUIRED:
+            return
+        # Every component by location. The east and north parts must both be there; an extra (the
+        # gust) is used only if it has data at all.
+        by_part = [{self._key(m): m for m in part.iter_points()} for part in self._parts]
+        extras = by_part[nbm.VECTOR_REQUIRED:]
+        used = by_part[:nbm.VECTOR_REQUIRED] + (extras if all(extras) else [])
+        # A point is kept only if every component used has it.
+        keys = [k for k in used[0] if all(k in d for d in used[1:])]
+        if not keys:
+            return
+        self._n = len(keys)
+        self.components = len(used)
+        self._models = [d[k] for d in used for k in keys]
+
+    @property
+    def point_count(self):
+        """N: the number of lattice points (a frame holds `components` times as many values)."""
+        self._ensure()
+        return self._n
+
+    def iter_points(self):
+        self._ensure()
+        yield from self._models
+
+    def __getitem__(self, coordinate):
+        raise KeyError(coordinate)      # a vector has no single-point model
+
+    def value_range(self, samples: int = 24):
+        """{min, max, uom, start, end} of the vector's magnitude over the forecast window."""
+        from datetime import datetime, timezone
+        import numpy as np
+        self._ensure()
+        fit = self._parts[0]._fit if self._parts else None
+        if not fit or not self._models:
+            return None
+        start = datetime.fromtimestamp(fit["start"], tz=timezone.utc)
+        end = datetime.fromtimestamp(fit["end"], tz=timezone.utc)
+        total = (end - start).total_seconds()
+        if total <= 0:
+            return None
+        n = self._n
+        evaluate = frame_evaluator(self._models)
+        vmin = vmax = None
+        for i in range(samples + 1):
+            epoch = min(fit["start"] + total * i / samples, fit["end"])
+            if evaluate is not None:
+                y = evaluate(epoch)
+            else:
+                y = np.array([_try_epoch(m, epoch) for m in self._models], dtype=float)
+            speed = np.hypot(y[:n], y[n:2 * n])
+            speed = speed[~np.isnan(speed)]
+            if speed.size == 0:
+                continue
+            lo, hi = float(speed.min()), float(speed.max())
+            vmin = lo if vmin is None or lo < vmin else vmin
+            vmax = hi if vmax is None or hi > vmax else vmax
+        if vmin is None:
+            return None
+        return {"min": vmin, "max": vmax, "uom": fit["units"],
+                "start": start.isoformat(), "end": end.isoformat()}
+
+
+def _try_epoch(model, epoch):
+    try:
+        return model.predict_epoch(epoch)
+    except Exception:
+        return float("nan")
+
+
 class NBMAccumulationEnsemble(NBMObservationEnsemble):
     """NBM accumulation ensemble (ASNOW/APCP). NBM publishes these as
     PER-INTERVAL amounts per forecast hour; this integrates each point's series

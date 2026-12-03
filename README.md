@@ -10,8 +10,9 @@ from a local api and map, with the caching and interpolation methods needed to
 use that data across time and space (any time step, any area).
 
 Layers: temperature, dewpoint, apparent temperature, relative humidity, wind
-speed and gust, sky cover, visibility, precipitation and snowfall (as totals or
-per interval), and air quality (PM2.5 and ozone, raw or NowCast).
+speed and gust, wind as moving arrows (speed and direction), sky cover,
+visibility, precipitation and snowfall (as totals or per interval), and air
+quality (PM2.5 and ozone, raw or NowCast).
 
 ## Running with Docker Compose
 
@@ -141,7 +142,55 @@ layout, `graph.dt=900` a 15-minute step (the hot cache pre-warms pin graphs at t
 A pin's name is the title of its graph and wins over `graph.title`, which names the
 graphs that have no pin. `models`, `lat`, `lon`, `token` and `fixture` are the map's to
 set and are ignored under the prefix; empty values are skipped. The prefix survives
-switching layers, and `/ha-preview/` keeps these parameters as they are.
+switching layers, and `/ha-preview/` keeps these parameters as they are. Dragging or
+resizing the title inside a graph records `graph.titleX`, `graph.titleY` and
+`graph.titleSize` in the map's URL for you (the title's text is not a shared setting).
+
+**Wind Vectors** shows the wind's speed and direction at once: arrows that travel
+across the map with the wind, coloured by speed on the snowfall total's blues (the legend,
+in mph) and pointing the way it blows. An arrow is only as strong as its wind: in still air
+it is all but invisible, and it reaches full strength a quarter of the way up the scale. The arrows move at the wind's real ground speed in the *timeline's* time:
+the animation runs `dt` forecast seconds per tick, so with the default 1 hour per second a
+10 mph wind carries an arrow about 16 km every second, a 20 mph wind twice as fast, and
+the arrows speed up and slow down with the playback speed and the time step. (In true
+real time they would be invisible: a regional view takes a day to cross.) Between two
+frames the field is blended in time, so the arrows turn smoothly with the forecast. Each
+arrow is drawn along its path of travel: its body is traced back from its tip through the
+wind it is moving in, so it bends where the wind curves, and its head points the way the
+wind blows at the tip. Each arrow fades in over the first arrow-length it travels on screen
+and out over the last, so faster arrows appear and disappear faster and every arrow is
+fully drawn by the time it has moved one body-length; a fade never takes less than 0.3 s
+(no popping) or more than 1.8 s (so slow or frozen arrows still come and go). One that
+reaches the edge of the data carries on past it in a straight line, with the last wind it
+had (there is no data beyond to steer it), fading out over that same distance. While the animation is paused they keep drifting
+through the frozen frame; add `windPause=freeze` to the URL to stop them (a
+reduced-motion preference does too). The Settings tab lists the settings for every layer
+first ("All layers": speed, time step, pin and legend size, the toggles), then the current
+layer's own under its name, if it has any. For Wind Vectors that is "Arrow length" and
+"Arrow head": multipliers from 0.25× to 3×, saved in the URL as `windLength` and
+`windHead`. The length starts at 1× and the head at 0.5×.
+
+"Show gusts" (`windGusts=1`; off by default) lets some arrows be gust arrows: white with
+a dark outline, travelling the way the wind blows at the gust speed (NBM's 10 m `GUST`;
+NBM gives gusts no direction of their own, so they take the wind's). Which arrows, and how
+many, comes from the data: each new arrow becomes a gust arrow with the chance, where it
+starts, that the air there is in a real gust — that the gust reaches the sustained wind
+plus 10 knots (the National Weather Service's definition of a gust) — by NBM's forecast of
+the gust and its ensemble spread (the `GUST` record marked "ens std dev"), taken as a normal
+distribution. On a calm day almost no arrows are gust arrows; where it is gusty, most are.
+They fade in and out like the wind arrows, including when the setting is switched. On this
+layer pins and the cursor box read `Wind: 5mph` and `Gusts: 10mph (40%)`, where the
+percentage is that same chance of a real gust at the spot.
+
+"Arrow speed" is a multiplier on how far the arrows travel, saved as `windSpeed`. At `1×`
+(the default) an arrow covers exactly the ground its air does in the forecast time shown: in
+a 3 mph wind it moves 3 miles while the timeline advances an hour, whatever the time step
+or playback speed. `2×` is twice that, `0.5×` half; −/+ step along 0.01, 0.02, 0.05 … 50,
+100, and Shift steps by a factor of 10. The forecast frames always blend at the
+animation's pace; only the arrows' distance changes. A pin on this layer reads
+the speed, and its graph and forecast are of the wind speed. Direction comes from NBM's
+wind direction and speed, combined into east and north components (an angle can't be
+interpolated across the 359°→0° wrap; the components can).
 
 The map's credit button (the basemap's required © OpenStreetMap / CARTO notice) is
 hidden by default and the distance scale sits in the top-right corner. Tick

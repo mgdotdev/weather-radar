@@ -29,6 +29,9 @@ def test_the_catalog_is_not_empty_and_has_the_headline_layers():
 def test_every_weather_layer_is_served_by_nbm(key):
     kind, label, attribute = WEATHER[key]
     assert nbm.supports(attribute), f"{key!r} reads {attribute!r}, which NBM has no element for"
+    if kind == app._VECTOR:                       # a vector layer is its components: each must be a servable element
+        assert all(nbm.ELEMENTS[c]["accum"] is False for c in nbm.VECTORS[attribute])
+        return
     assert nbm.ELEMENTS[attribute]["accum"] == (kind == app._ACCUMULATION) or kind == app._OBSERVATION
 
 

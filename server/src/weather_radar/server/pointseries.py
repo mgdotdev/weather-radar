@@ -116,6 +116,8 @@ def targets_for_url(url):
         if profile is None:
             return out
         kind, attr = profile["kind"], profile["attribute"]
+        if kind == "vector":
+            kind, attr = "observation", "wind-speed"        # the pin's graph of a wind layer plots the speed
         for item in (q.get("pins", [""])[0]).split(";"):
             f = item.split(",")
             try:

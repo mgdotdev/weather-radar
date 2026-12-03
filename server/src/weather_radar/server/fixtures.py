@@ -55,6 +55,33 @@ def enabled():
     return os.environ.get("WR_PREVIEW_FIXTURES", "1") != "0"
 
 
+def is_vector(attribute, kind):
+    """The wind layer: four values per point (east, north, gust speed, gust spread) instead of one."""
+    return kind == "vector" or attribute == "wind"
+
+
+def _wind(lat, lon, epoch, start):
+    """(east, north) components in mph of a smooth synthetic wind: the speed of the sample wind-speed
+    field, blowing from a direction that swings slowly with place and time."""
+    speed = _value(_SPECS["wind-speed"], lat, lon, epoch, start)
+    hours = max(0.0, (epoch - start) / 3600.0)
+    toward = math.radians(225.0 + 100.0 * math.sin(lon * 1.1 - lat * 1.7 + hours / 11.0))   # FROM this direction
+    return -speed * math.sin(toward), -speed * math.cos(toward)
+
+
+def _gust(lat, lon, epoch, start):
+    """The sample gust speed (mph): gusty sample weather, 1.3-1.7x the wind plus a few mph, so the
+    chance of a real gust (10 kt over the wind) spans most of 0-100% across the area."""
+    speed = _value(_SPECS["wind-speed"], lat, lon, epoch, start)
+    hours = max(0.0, (epoch - start) / 3600.0)
+    return speed * (1.5 + 0.2 * math.sin(lat * 3.1 + lon * 0.7 + hours / 5.0)) + 6.0
+
+
+def _gust_spread(lat, lon, epoch, start):
+    """The sample gust's ensemble spread (mph): larger for stronger gusts, as in the real data."""
+    return 1.5 + 0.2 * _gust(lat, lon, epoch, start)
+
+
 def _spec(attribute, kind=None):
     a = (attribute or "").lower()
     base = a[: -len("-nowcast")] if a.endswith("-nowcast") else a
@@ -103,7 +130,7 @@ def _json(obj, status=200):
 
 
 def _range(attribute, kind, q):
-    spec = _spec(attribute, kind)
+    spec = ("mph", 0.0, _SPECS["wind-speed"][2], False) if is_vector(attribute, kind) else _spec(attribute, kind)
     uom, lo, hi, accum = spec
     start, end = _window()
     pts = lattice(_num(q, "lat", 0), _num(q, "lon", 0), _num(q, "width", 1), _num(q, "height", 1))
@@ -119,11 +146,14 @@ def _range(attribute, kind, q):
 def _stream(attribute, kind, q):
     """The binary-sidecar frame stream (see weather_radar.lib.framing), gzipped
     exactly as the real endpoints send it."""
-    spec = _spec(attribute, kind)
+    vector = is_vector(attribute, kind)
+    spec = _SPECS["wind-speed"] if vector else _spec(attribute, kind)
     uom = spec[0]
     start, end = _window()
     lat, lon = _num(q, "lat", 0), _num(q, "lon", 0)
     coords = lattice(lat, lon, _num(q, "width", 1), _num(q, "height", 1))
+    if vector:
+        coords = coords * 4                               # the lattice four times: east, north, gust, spread
     def opt(k):
         return float(q[k]) if q.get(k) not in (None, "") else None
     epochs = [e for e in frame_times(opt("start"), opt("end"), int(_num(q, "dt", 0)), q.get("times"))
@@ -131,7 +161,13 @@ def _stream(attribute, kind, q):
     scale, offset = framing.choose_scale(uom)
     body = framing.record(framing.encode_header(uom, coords, scale, offset))
     for e in epochs:
-        vals = [_value(spec, c[1], c[0], e, start) for c in coords]
+        if vector:
+            n = len(coords) // 4
+            parts = [_wind(c[1], c[0], e, start) for c in coords[:n]]
+            vals = ([p[0] for p in parts] + [p[1] for p in parts] + [_gust(c[1], c[0], e, start) for c in coords[:n]]
+                    + [_gust_spread(c[1], c[0], e, start) for c in coords[:n]])
+        else:
+            vals = [_value(spec, c[1], c[0], e, start) for c in coords]
         body += framing.record(framing.encode_frame(e, vals, scale, offset))
     return 200, {"Content-Encoding": "gzip"}, gzip.compress(body, compresslevel=3), "application/octet-stream"
 

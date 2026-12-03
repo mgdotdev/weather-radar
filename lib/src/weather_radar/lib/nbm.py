@@ -177,12 +177,56 @@ ELEMENTS = {
     "visibility":                   {"var": "VIS",   "level": "surface",          "units": "mi",      "convert": _M_TO_MI,   "nonneg": True,  "accum": False},
     "quantitative-precipitation":   {"var": "APCP",  "level": "surface",          "units": "in",      "convert": _MM_TO_IN,  "nonneg": True,  "accum": True},
     "snowfall-amount":              {"var": "ASNOW", "level": "surface",          "units": "in",      "convert": _M_TO_IN,   "nonneg": True,  "accum": True},
+    # The wind as EAST and NORTH components, derived per cell from the published speed and
+    # direction (see wind_components). A direction is an angle, which wraps (350 -> 10 degrees is
+    # a 20 degree change, not a 340 degree one) and so can't be interpolated in time or space; the
+    # components can, like any other scalar. `vector` = (speed element, direction element, which
+    # component). `var`/`level` name the speed record (what the freshness checks look at).
+    "wind-u":                       {"var": "WIND",  "level": "10 m above ground","units": "mph",     "convert": _MS_TO_MPH, "nonneg": False, "accum": False, "vector": ("wind-speed", "wind-direction", "u")},
+    "wind-v":                       {"var": "WIND",  "level": "10 m above ground","units": "mph",     "convert": _MS_TO_MPH, "nonneg": False, "accum": False, "vector": ("wind-speed", "wind-direction", "v")},
+    # The gust's ensemble standard deviation: how far the members spread around the gust forecast.
+    # The map uses it to say how likely a real gust (10 kt over the sustained wind) is at each point.
+    "wind-gust-spread":             {"var": "GUSTSD","level": "10 m above ground","units": "mph",     "convert": _MS_TO_MPH, "nonneg": True,  "accum": False},
 }
+
+# A VECTOR layer is served as the component elements that make it up. The layer's own name (the
+# catalog attribute) is the key; it has no element of its own. The first two are the vector's east and
+# north parts; any after them are extra values carried with it at each point — for the wind, the GUST
+# speed and its ensemble spread (NBM has no gust direction: a gust is taken to blow the way the wind does).
+VECTORS = {"wind": ("wind-u", "wind-v", "wind-gust", "wind-gust-spread")}
+VECTOR_REQUIRED = 2              # (the east and north parts; the extras come all together or not at all)
 
 
 def supports(attribute):
-    """True if `attribute` (kebab-case) has an NBM element mapping."""
+    """True if `attribute` (kebab-case) has an NBM element mapping (a vector layer counts when
+    its components do)."""
+    if attribute in VECTORS:
+        return all(c in ELEMENTS for c in VECTORS[attribute])
     return attribute in ELEMENTS
+
+
+def wind_components(speed, direction):
+    """(u, v): the eastward and northward parts of a wind, from its speed and the direction it
+    blows FROM (meteorological degrees, clockwise from north). A wind from the north (0) blows
+    toward the south, so v = -speed; from the east (90) it blows west, so u = -speed.
+
+    Arrays (or scalars). Where either input is missing — NaN or the GRIB fill value — both
+    components are the fill value, so the fit masks that cell like any other missing one."""
+    import numpy as np
+    s = np.asarray(speed, dtype=float)
+    d = np.asarray(direction, dtype=float)
+    bad = ~np.isfinite(s) | ~np.isfinite(d) | (np.abs(s) >= _FILL) | (np.abs(d) >= _FILL)
+    s0 = np.where(bad, 0.0, s)
+    rad = np.radians(np.where(bad, 0.0, d))
+    u = np.where(bad, _FILL, -s0 * np.sin(rad))
+    v = np.where(bad, _FILL, -s0 * np.cos(rad))
+    return u, v
+
+
+def _primary(attribute):
+    """The element whose records stand for `attribute` in the freshness checks: a vector layer's
+    first component (both are built from the same cycle's wind records)."""
+    return VECTORS[attribute][0] if attribute in VECTORS else attribute
 
 
 # --- Cycle resolution -------------------------------------------------------
@@ -416,10 +460,16 @@ def _fetch_idx_lines(day, cc, fhour):
     return lines
 
 
+# Elements read from a record that is not the deterministic one: their own `var` (so their cache files
+# and misses are their own) -> (the .idx variable, the record's trailing tag).
+_VARIANTS = {"GUSTSD": ("GUST", "ens std dev")}       # the gust's ensemble standard deviation
+
+
 def _find_record_range(lines, var, level, want_interval=None, fhour=None):
     """Locate the DETERMINISTIC record (var, level) in idx `lines` and return
     (start_byte, end_byte_or_None). Deterministic = empty trailing field (no
-    `prob`/`% level`/`ens std dev`).
+    `prob`/`% level`/`ens std dev`). A `var` listed in _VARIANTS selects that
+    tagged record instead (e.g. GUSTSD: the GUST record tagged `ens std dev`).
 
     Selection:
       * Instantaneous (want_interval None): the single '... N hour fcst' record.
@@ -432,14 +482,15 @@ def _find_record_range(lines, var, level, want_interval=None, fhour=None):
     end_at_fh = None           # (ilen, start, end) longest ending at fhour
     longest = None             # (ilen, start, end) longest overall
     inst = None                # instantaneous record
+    idx_var, want_extra = _VARIANTS.get(var, (var, ""))
     for i, ln in enumerate(lines):
         p = ln.split(":")
         if len(p) < 6:
             continue
-        if p[3] != var or p[4] != level:
+        if p[3] != idx_var or p[4] != level:
             continue
         extra = p[6] if len(p) > 6 else ""
-        if extra != "":          # skip prob / percentile / std-dev records
+        if extra != want_extra:  # (by default: skip prob / percentile / std-dev records)
             continue
         desc = p[5]
         start = int(p[1])
@@ -793,6 +844,43 @@ def _load_grid(attribute):
     return result
 
 
+def _vector_grid(attribute):
+    """The grid of a derived wind component: the speed grid and the direction grid, paired by
+    forecast time. Each frame holds the (speed, direction) arrays; the component is worked out
+    from the cells an area actually uses (see _cells), so nothing is copied or held twice."""
+    speed_attr, dir_attr, _which = ELEMENTS[attribute]["vector"]
+    speed, direction = _load_grid(speed_attr), _load_grid(dir_attr)
+    if speed is None or direction is None:
+        return None
+    by_epoch = {epoch: vals for epoch, vals in direction["frames"]}
+    frames = [(epoch, (vals, by_epoch[epoch])) for epoch, vals in speed["frames"] if epoch in by_epoch]
+    if not frames:
+        return None
+    retry = [r for r in (speed.get("retry_at"), direction.get("retry_at")) if r is not None]
+    return {**speed, "key": (speed["key"], direction["key"], attribute), "frames": frames,
+            "retry_at": min(retry) if retry else None}
+
+
+def _grid_for(attribute):
+    """The parsed grid behind `attribute`: its own records, or for a derived wind component the
+    paired speed and direction records."""
+    spec = ELEMENTS.get(attribute)
+    if spec is not None and spec.get("vector"):
+        return _vector_grid(attribute)
+    return _load_grid(attribute)
+
+
+def _cells(vals, idx, spec):
+    """The values of the selected cells `idx` from one frame of a grid: the frame's array, or for
+    a derived wind component the component worked out from that frame's speed and direction."""
+    vector = spec.get("vector")
+    if vector is None:
+        return vals[idx]
+    speed, direction = vals
+    u, v = wind_components(speed[idx], direction[idx])
+    return u if vector[2] == "u" else v
+
+
 _IDX_CONCURRENCY = int(os.environ.get("NBM_IDX_CONCURRENCY", "8"))
 _INCOMPLETE_RETRY_SECONDS = int(os.environ.get("NBM_INCOMPLETE_RETRY_SECONDS", "60"))
 
@@ -803,6 +891,7 @@ def cycle_token(attribute):
     a newer cycle appears or when more hours of the current cycle land (so a
     bundle built mid-upload is superseded), and — unlike a file mtime — does NOT
     change when the same data is merely re-fetched or re-stamped."""
+    attribute = _primary(attribute)
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return 0.0
@@ -822,6 +911,7 @@ def cycle_token(attribute):
 def grid_mtime(attribute):
     """Newest on-disk mtime of the records backing `attribute`, or 0.0 — the
     freshness signal for NBM bundles."""
+    attribute = _primary(attribute)
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return 0.0
@@ -898,7 +988,7 @@ def fit_area(area, attribute, accumulate=False):
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return None
-    grid = _load_grid(attribute)
+    grid = _grid_for(attribute)
     if grid is None or grid["tree"] is None or not grid["frames"]:
         return None
 
@@ -919,7 +1009,7 @@ def fit_area(area, attribute, accumulate=False):
     epochs = np.array([e for e, _ in grid["frames"]], dtype=float)
     # Gather only the selected cells from each frame. (Stacking whole frames
     # first would copy every ~3.7M-cell grid for every fit.)
-    series = np.vstack([v[idx] for _, v in grid["frames"]])
+    series = np.vstack([_cells(v, idx, spec) for _, v in grid["frames"]])
 
     convert = spec["convert"]
     # For ACCUMULATION, anchor the cumulative zero at the cycle init (f000) —

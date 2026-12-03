@@ -438,7 +438,8 @@ def prefetch_stream(lat: float, lon: float, width: float=1, height: float=1,
         # Reported as one phase so the client's progress label still advances.
         try:
             from weather_radar.lib import nbm
-            nbm._load_grid(model)  # download (writer) + parse + cache
+            for element in nbm.VECTORS.get(model, (model,)):   # (a vector layer is its components)
+                nbm._grid_for(element)  # download (writer) + parse + cache
         except Exception:
             pass
         yield json.dumps({"phase": "data", "done": 1, "total": 1}) + "\n"

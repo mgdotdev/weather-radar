@@ -8,6 +8,7 @@ and fails on any uncaught page error. Skipped unless Playwright, its Chromium
 and network access to the map library CDN are available.
 """
 import json
+import math
 import os
 import re
 import time
@@ -1685,3 +1686,1080 @@ class TestGraphDateAxis:
         assert g.evaluate("document.getElementById('graph').data.length") == 1
         assert g.evaluate("document.getElementById('graph')._fullLayout.xaxis.hoverformat") in ("", None)
         g.close()
+
+
+class TestWindArrows:
+    """The wind layer: arrows that travel with the wind, at the wind's speed in the timeline's time."""
+
+    MPS = 0.44704
+
+    def _open(self, ctx, query="", dt=3600, speed=1, size=(1100, 750), model="wind"):
+        for other in ctx.pages:                       # park every other page: a second animating map would starve this one of frames
+            if other.url.startswith(ORIGIN):
+                other.goto("about:blank")
+        pg = ctx.new_page()
+        pg._wind_test = True
+        pg.errors = []
+        pg.on("pageerror", lambda e: pg.errors.append(str(e)))
+        pg.set_viewport_size({"width": size[0], "height": size[1]})
+        pg.goto(f"{ORIGIN}/map/models/{model}/?lat={LAT}&lon={LON}&width={W}&height={H}&dt={dt}&speed={speed}&fixture=1{query}",
+                wait_until="load", timeout=45000)
+        pg.wait_for_selector("#legend", state="visible", timeout=30000)
+        pg.wait_for_function("window.__wind && window.__wind().count > 20", timeout=30000)
+        return pg
+
+    def _pause(self, pg):
+        _click(pg, "playPause")
+        pg.wait_for_timeout(300)
+
+    def _track(self, pg, ms=500):
+        """Two snapshots of the arrows `ms` apart; the arrows alive (and not re-seeded) in both."""
+        a = pg.evaluate("window.__wind()")
+        pg.wait_for_timeout(ms)
+        b = pg.evaluate("window.__wind()")
+        before = {(x["id"], x["gen"]): x for x in a["arrows"]}                            # the SAME arrow: its slot and its seeding
+        pairs = [(before[(x["id"], x["gen"])], x) for x in b["arrows"]
+                 if (x["id"], x["gen"]) in before and x["age"] - before[(x["id"], x["gen"])]["age"] > 100
+                 and not x["dying"] and not before[(x["id"], x["gen"])]["dying"]]           # (one fading out at the data's edge has stopped)
+        return a, b, pairs
+
+    # Each arrow across one animation frame, against a REFERENCE: its start position carried through the
+    # same wind field (window.__windAt) in fine 5-second midpoint steps, for exactly the forecast time the
+    # frame advanced it (its age difference x the arrows' rate). Where the arrow really ended up must
+    # match where the air would have.
+    FRAME_REF_JS = r"""() => new Promise(res => requestAnimationFrame(() => {
+      const a = window.__wind()
+      requestAnimationFrame(() => {
+        const b = window.__wind(), before = new Map(a.arrows.map(x => [x.id + ':' + x.gen, x])), out = []
+        const MPS = 0.44704, kLat = 1 / 110540, kLon = (lat) => 1 / (111320 * Math.cos(lat * Math.PI / 180))
+        for (const x of b.arrows) {
+          const o = before.get(x.id + ':' + x.gen)
+          if (!o || o.dying || x.dying || !(x.age > o.age)) continue
+          let T = (x.age - o.age) * a.rate, lon = o.lon, lat = o.lat, ok = true    // forecast seconds to cover
+          while (T > 1e-9 && ok) {
+            const h = Math.min(5, T)
+            const w0 = window.__windAt(lon, lat); if (!w0) { ok = false; break }
+            const mLat = lat + w0[1] * MPS * h / 2 * kLat, mLon = lon + w0[0] * MPS * h / 2 * kLon(lat)
+            const w1 = window.__windAt(mLon, mLat); if (!w1) { ok = false; break }
+            lat += w1[1] * MPS * h * kLat; lon += w1[0] * MPS * h * kLon(mLat); T -= h
+          }
+          if (ok) out.push({ start: [o.lon, o.lat], end: [x.lon, x.lat], ref: [lon, lat] })
+        }
+        res({ rate: a.rate, out })
+      })
+    }))"""
+
+    def _metres(self, p, q):
+        return ((q[0] - p[0]) * 111320 * math.cos(math.radians((p[1] + q[1]) / 2)), (q[1] - p[1]) * 110540)
+
+    def _assert_moves_with_the_wind(self, pg, frames=6):
+        """Returns the arrows' rate (forecast seconds per real ms) after checking every arrow's step."""
+        checked, rate = [], None
+        for _ in range(frames):
+            r = pg.evaluate(self.FRAME_REF_JS)
+            rate = r["rate"]
+            for row in r["out"]:
+                want = self._metres(row["start"], row["ref"]); got = self._metres(row["start"], row["end"])
+                dist = math.hypot(*want)
+                if dist < 20:                                                       # (calm arrows move too little to judge)
+                    continue
+                assert math.hypot(got[0] - want[0], got[1] - want[1]) < 0.02 * dist, row   # same distance AND direction, to 2%
+                checked.append(math.hypot(*got) / dist)
+            pg.wait_for_timeout(150)
+        assert len(checked) >= 100, len(checked)
+        assert sorted(checked)[len(checked) // 2] == pytest.approx(1.0, abs=0.005)
+        return rate
+
+    def _expected_move(self, p0, p1, rate):
+        """Metres east/north an arrow should have moved: the wind it felt x the forecast time that passed.
+        (`age` advances by exactly the real time the arrows were integrated over.)"""
+        d_age = p1["age"] - p0["age"]
+        u, v = (p0["u"] + p1["u"]) / 2, (p0["v"] + p1["v"]) / 2
+        return u * self.MPS * rate * d_age, v * self.MPS * rate * d_age
+
+    def _actual_move(self, p0, p1):
+        import math
+        return ((p1["lon"] - p0["lon"]) * 111320 * math.cos(math.radians((p0["lat"] + p1["lat"]) / 2)),
+                (p1["lat"] - p0["lat"]) * 110540)
+
+    @pytest.mark.parametrize("dt, speed", [(3600, 1), (900, 1), (1800, 2)])
+    def test_arrows_move_at_the_winds_speed_in_forecast_time(self, page, dt, speed):
+        pg0, _, _ = page
+        pg = self._open(pg0.context, dt=dt, speed=speed)
+        self._pause(pg)
+        rate = self._assert_moves_with_the_wind(pg)
+        assert rate == pytest.approx(dt * speed / 1000, rel=1e-6)                         # forecast seconds per real ms
+        assert pg.errors == []
+        pg.close()
+
+    def test_a_faster_wind_carries_its_arrow_proportionally_faster(self, page):
+        pg = self._open(page[0].context)
+        self._pause(pg)
+        d = pg.evaluate("window.__wind()")
+        speeds = sorted(math.hypot(a["u"], a["v"]) for a in d["arrows"] if not a["dying"])
+        assert speeds[-1] > 2 * max(speeds[0], 0.5)        # winds that differ a lot are on the map...
+        self._assert_moves_with_the_wind(pg)                # ...and each arrow covers exactly its own air's path
+        pg.close()
+
+    def test_the_wind_from_the_west_moves_arrows_east_and_from_the_south_moves_them_north(self, page):
+        pg = self._open(page[0].context)
+        self._pause(pg)
+        checked = 0
+        for _ in range(6):                                  # single frames: metres of travel, so no turns in between
+            a, b = pg.evaluate(self.FRAME_PAIR_JS)
+            before = {(x["id"], x["gen"]): x for x in a["arrows"]}
+            for x in b["arrows"]:
+                o = before.get((x["id"], x["gen"]))
+                if not o or o["dying"] or x["dying"] or not x["age"] > o["age"]:
+                    continue
+                ax, ay = self._actual_move(o, x)
+                if abs(o["u"]) > 1:
+                    assert (ax > 0) == (o["u"] > 0), (o, x)
+                    checked += 1
+                if abs(o["v"]) > 1:
+                    assert (ay > 0) == (o["v"] > 0), (o, x)
+                    checked += 1
+            pg.wait_for_timeout(150)
+        assert checked >= 100
+        pg.close()
+
+    def test_they_keep_flowing_while_paused_and_can_be_frozen(self, page):
+        pg = self._open(page[0].context)
+        self._pause(pg)
+        _, _, flowing = self._track(pg, 900)
+        assert any(abs(p1["lon"] - p0["lon"]) > 1e-4 or abs(p1["lat"] - p0["lat"]) > 1e-4 for p0, p1 in flowing)
+        pg.close()
+        pg = self._open(page[0].context, "&windPause=freeze")
+        self._pause(pg)
+        _, _, still = self._track(pg, 900)
+        assert still and all(p0["lon"] == p1["lon"] and p0["lat"] == p1["lat"] for p0, p1 in still)
+        pg.close()
+
+    def test_a_reduced_motion_preference_keeps_the_arrows_still(self, page):
+        ctx = page[0].context.browser.new_context(viewport={"width": 1100, "height": 750}, reduced_motion="reduce")
+        import re as _re
+        from urllib.parse import urlparse as _up
+        def handle(route):
+            if _re.fullmatch(r"/map/models/[^/]+/", _up(route.request.url).path):
+                return route.fulfill(body=map_html(route.request.url), content_type="text/html; charset=utf-8")
+            return serve_api(route)
+        ctx.route(f"{ORIGIN}/**", handle)
+        pg = self._open(ctx)
+        self._pause(pg)
+        a = pg.evaluate("window.__wind()")
+        pg.wait_for_timeout(1200)
+        b = pg.evaluate("window.__wind()")
+        pos = lambda d: {(x["id"], x["gen"]): (x["lon"], x["lat"]) for x in d["arrows"]}
+        assert a["count"] > 20 and pos(a) == {k: v for k, v in pos(b).items() if k in pos(a)}
+        ctx.close()
+
+    def test_the_field_blends_toward_the_next_frame_while_playing(self, page):
+        pg = self._open(page[0].context)
+        blends = [pg.evaluate("window.__wind().blend") for _ in range(1)]
+        samples = []
+        for _ in range(26):
+            samples.append(pg.evaluate("window.__wind().blend"))
+            pg.wait_for_timeout(100)
+        assert min(samples) < 0.25 and max(samples) > 0.75                                # sweeps 0 -> 1 within a tick
+        rises = [b - a for a, b in zip(samples, samples[1:]) if b >= a]
+        assert len(rises) >= 15                                                            # smoothly, not in one jump
+        pg.close()
+
+    def test_arrows_steered_by_the_wind_stay_inside_the_data(self, page):
+        pg = self._open(page[0].context)
+        d = pg.evaluate("window.__wind()")
+        half_lon = (W / 2) / (111.32 * __import__("math").cos(__import__("math").radians(LAT))) * 1.12
+        half_lat = (H / 2) / 111.32 * 1.12
+        steered = [a for a in d["arrows"] if not a["dying"]]                   # (one leaving the data carries on past it, fading)
+        assert len(steered) > 20 and all(abs(a["lon"] - LON) <= half_lon and abs(a["lat"] - LAT) <= half_lat for a in steered)
+        pg.close()
+
+    def test_more_arrows_in_a_bigger_window_and_none_over_the_controls_layer(self, page):
+        small = self._open(page[0].context, size=(500, 400))
+        n_small = small.evaluate("window.__wind().count")
+        small.close()
+        big = self._open(page[0].context, size=(1100, 750))
+        n_big = big.evaluate("window.__wind().count")
+        assert 40 <= n_small < n_big <= 1400 and n_big > 3 * n_small
+        z = big.evaluate("(() => { const c = document.getElementById('windCanvas'); const cs = getComputedStyle(c); return [cs.pointerEvents, c.parentElement.className] })()")
+        assert z[0] == "none"                                                              # clicks reach the map and the pins
+        big.close()
+
+    # Each isolated, fully drawn arrow: its path (screen, tail first), its head size, and the alpha of
+    # the canvas pixels around it. Isolated = no other arrow's path comes within `clear` px of it.
+    ARROWS_JS = r"""(clear) => {
+      const c = document.getElementById('windCanvas'), dpr = window.devicePixelRatio || 1
+      const ctx = c.getContext('2d'), W = c.width / dpr, H = c.height / dpr
+      const drawn = window.__wind({ paths: true }).arrows.filter(a => a.path && a.fade > 0.02)
+      // (only around the ends that get measured: the tip, where the head is, and the tail)
+      const ends = (a) => [a.path[0], a.path[a.path.length - 1]]
+      const near = (a, o) => ends(a).some(p => o.path.some(q => Math.hypot(p[0] - q[0], p[1] - q[1]) < clear + a.head))
+      const out = []
+      for (const a of drawn) {
+        if (a.dying || !(a.fade > 0.9) || a.path.length < 4) continue
+        let arc = 0
+        for (let i = 1; i < a.path.length; i++) arc += Math.hypot(a.path[i][0] - a.path[i - 1][0], a.path[i][1] - a.path[i - 1][1])
+        if (arc < 0.9 * a.len) continue                                                  // (cut short at the data's edge)
+        const xs = a.path.map(p => p[0]), ys = a.path.map(p => p[1])
+        const x0 = Math.floor(Math.min(...xs) - 30), y0 = Math.floor(Math.min(...ys) - 30)
+        const x1 = Math.ceil(Math.max(...xs) + 30), y1 = Math.ceil(Math.max(...ys) + 30)
+        if (x0 < 0 || y0 < 0 || x1 > W || y1 > H) continue
+        if (drawn.some(o => o !== a && near(a, o))) continue
+        const img = ctx.getImageData(x0 * dpr, y0 * dpr, (x1 - x0) * dpr, (y1 - y0) * dpr)
+        const ink = [], reach = a.head + 4
+        const toPath = (px, py) => { let best = Infinity
+          for (let i = 1; i < a.path.length; i++) { const p = a.path[i - 1], q = a.path[i]
+            const dx = q[0] - p[0], dy = q[1] - p[1], L = dx * dx + dy * dy || 1
+            const t = Math.max(0, Math.min(1, ((px - p[0]) * dx + (py - p[1]) * dy) / L))
+            best = Math.min(best, Math.hypot(px - p[0] - t * dx, py - p[1] - t * dy)) }
+          return best }
+        for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
+          const al = img.data[(y * img.width + x) * 4 + 3]
+          const px = x0 + (x + 0.5) / dpr, py = y0 + (y + 0.5) / dpr
+          if (al >= 40 && toPath(px, py) <= reach) ink.push([px, py])
+        }
+        out.push({ path: a.path, head: a.head, len: a.len, ink })
+      }
+      return out
+    }"""
+
+    @staticmethod
+    def _wing_extent(arrow, at_tip=True):
+        """How far the ink spreads sideways from the arrow's line near one end: the head's wings at the
+        tip; just the stroke at the tail."""
+        path = arrow["path"]
+        end, prev = (path[-1], path[-2]) if at_tip else (path[0], path[1])
+        k = 2 if len(path) > 2 else 1
+        back = path[-1 - k] if at_tip else path[k]
+        dx, dy = end[0] - back[0], end[1] - back[1]
+        L = math.hypot(dx, dy) or 1
+        ux, uy = dx / L, dy / L
+        reach = arrow["head"] * 1.1
+        side = []
+        for x, y in arrow["ink"]:
+            along = (x - end[0]) * ux + (y - end[1]) * uy               # >0 beyond the end, <0 toward the body
+            if -reach <= along <= 1:
+                side.append(abs(-(x - end[0]) * uy + (y - end[1]) * ux))
+        side.sort()
+        return side[int(0.97 * (len(side) - 1))] if side else 0.0
+
+    def _isolated(self, pg, clear=12, snapshots=1):
+        """Isolated arrows, pooled over a few snapshots (arrows keep being re-seeded, even when frozen)."""
+        out = []
+        for i in range(snapshots):
+            if i:
+                pg.wait_for_timeout(2500)
+            out += [a for a in pg.evaluate(self.ARROWS_JS, clear) if len(a["ink"]) > 30]
+        return out
+
+    def test_each_arrow_bends_along_the_wind_it_travels_in(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze")
+        self._pause(pg)
+        pg.wait_for_timeout(800)
+        d = pg.evaluate("window.__wind({paths: true})")
+        checked = bent = 0
+        for a in d["arrows"]:
+            g = a["geo"]
+            if not g or len(g) < 5 or a["dying"]:
+                continue
+            for (lon0, lat0), (lon1, lat1) in zip(g, g[1:]):
+                mid = ((lon0 + lon1) / 2, (lat0 + lat1) / 2)
+                w = pg.evaluate("([lo, la]) => window.__windAt(lo, la)", list(mid))
+                if not w or math.hypot(*w) < 2:
+                    continue
+                east = (lon1 - lon0) * 111320 * math.cos(math.radians(mid[1])); north = (lat1 - lat0) * 110540
+                diff = math.degrees(math.atan2(east, north) - math.atan2(w[0], w[1]))
+                diff = (diff + 180) % 360 - 180
+                assert abs(diff) < 8, (a["id"], diff)                      # each piece of the body runs WITH the wind there
+                checked += 1
+            a0 = math.atan2(g[1][0] - g[0][0], g[1][1] - g[0][1]); a1 = math.atan2(g[-1][0] - g[-2][0], g[-1][1] - g[-2][1])
+            bent += abs((math.degrees(a1 - a0) + 180) % 360 - 180) > 3
+            if checked > 400:
+                break
+        assert checked > 200
+        assert bent >= 5                                                      # and some really do curve
+        pg.close()
+
+    def test_an_arrows_length_is_measured_along_its_curve(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze")
+        self._pause(pg)
+        pg.wait_for_timeout(800)
+        d = pg.evaluate("window.__wind({paths: true})")
+        arcs = [(sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(a["path"], a["path"][1:])), a["len"])
+                for a in d["arrows"] if a["path"] and not a["dying"]]
+        assert len(arcs) > 50
+        assert all(arc <= length * 1.03 + 1 for arc, length in arcs)          # never longer than asked
+        full = [arc / length for arc, length in arcs if arc > 0.9 * length]
+        assert len(full) >= 0.8 * len(arcs)                                  # (shorter only where the data ends)
+        assert all(32 <= length <= 80 for _, length in arcs)                 # the default 32..80 px
+        pg.close()
+
+    def test_the_head_is_at_the_tip(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze&windHead=1", size=(1400, 900))
+        self._pause(pg)
+        pg.wait_for_timeout(1200)
+        rows = self._isolated(pg)
+        assert len(rows) >= 4, len(rows)
+        for a in rows:
+            tip, tail = self._wing_extent(a, True), self._wing_extent(a, False)
+            assert tip > tail + 0.25 * a["head"], (tip, tail, a["head"])       # the wings spread the ink at the tip only
+        pg.close()
+
+    @pytest.mark.parametrize("param, value", [("windLength", 2.0), ("windLength", 0.5), ("windHead", 2.0)])
+    def test_the_length_and_head_settings_scale_what_is_drawn(self, page, param, value):
+        base = self._open(page[0].context, "&windPause=freeze", size=(1400, 900))
+        self._pause(base)
+        base.wait_for_timeout(1200)
+        b = base.evaluate("window.__wind({paths: true})")
+        b_iso = self._isolated(base, snapshots=3) if param == "windHead" else []
+        base.close()
+        pg = self._open(page[0].context, f"&windPause=freeze&{param}={value}", size=(1400, 900))
+        self._pause(pg)
+        pg.wait_for_timeout(1200)
+        d = pg.evaluate("window.__wind({paths: true})")
+        med = lambda xs: sorted(xs)[len(xs) // 2]
+        if param == "windLength":
+            arc = lambda arrows: [sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(a["path"], a["path"][1:]))
+                                  for a in arrows if a["path"] and not a["dying"]]
+            assert med(arc(d["arrows"])) / med(arc(b["arrows"])) == pytest.approx(value, rel=0.15)
+            assert med([a["head"] for a in d["arrows"] if a["head"]]) == pytest.approx(med([a["head"] for a in b["arrows"] if a["head"]]), rel=0.02)
+        else:
+            # each arrow's head is (6 px + a tenth of its speed's base length, at most 14 px) x the setting
+            for a in d["arrows"]:
+                if a["head"]:
+                    assert a["head"] == pytest.approx(min(14.0, 6 + 0.1 * a["len"]) * value, rel=1e-6)
+            for a in b["arrows"]:
+                if a["head"]:
+                    assert a["head"] == pytest.approx(min(14.0, 6 + 0.1 * a["len"]) * 0.5, rel=1e-6)      # (the default: 0.5x)
+            iso = self._isolated(pg, snapshots=3)
+            assert len(iso) >= 3 and len(b_iso) >= 3
+            ratio = med([self._wing_extent(a) for a in iso]) / med([self._wing_extent(a) for a in b_iso])
+            assert ratio > 1.5                                                # the drawn wings really are bigger
+            assert med([a["len"] for a in d["arrows"] if a["len"]]) == pytest.approx(med([a["len"] for a in b["arrows"] if a["len"]]), rel=0.1)
+        pg.close()
+
+    def test_the_settings_are_in_the_settings_tab_on_the_wind_layer_only(self, page):
+        pg = self._open(page[0].context)
+        assert not pg.evaluate("""(id) => { let el = document.getElementById(id)
+            for (; el && el.id !== 'panelSettings'; el = el.parentElement) if (getComputedStyle(el).display === 'none') return true
+            return false }""", "windLengthUp")                  # shown on the wind layer
+        assert pg.inner_text("#windLengthLabel") == "1.00×" and pg.inner_text("#windHeadLabel") == "0.50×"   # the defaults
+        assert _url_param(pg, "windHead") is None
+        _click(pg, "windLengthUp"); _click(pg, "windLengthUp")
+        _click(pg, "windHeadUp", shift=True)
+        assert _url_param(pg, "windLength") == "1.1" and _url_param(pg, "windHead") == "0.75"
+        assert pg.inner_text("#windLengthLabel") == "1.10×" and pg.inner_text("#windHeadLabel") == "0.75×"
+        _click(pg, "windHeadDown", shift=True)
+        assert _url_param(pg, "windHead") is None                                                 # back to the default: unwritten
+        pg.wait_for_timeout(400)
+        lens = [a["len"] for a in pg.evaluate("window.__wind()")["arrows"] if a["len"]]
+        assert lens and min(lens) >= 32 * 1.1 - 0.01 and max(lens) <= 80 * 1.1 + 0.01            # applied at once, no reload
+        for _ in range(60):
+            _click(pg, "windHeadDown")
+        assert _url_param(pg, "windHead") == "0.25"                                               # clamped at the bottom
+        _click(pg, "windLengthDown"); _click(pg, "windLengthDown")
+        assert _url_param(pg, "windLength") is None                                               # back to 1: dropped from the URL
+        url = pg.url
+        pg.reload(wait_until="load", timeout=90000); pg.wait_for_function("window.__wind && window.__wind().count > 20", timeout=60000)
+        assert pg.inner_text("#windHeadLabel") == "0.25×"                                         # kept across a reload
+        pg.close()
+
+    def test_at_1x_an_arrow_covers_its_airs_distance_in_forecast_time(self, page):
+        """The user's own check: at 1x, an arrow in a 3 mph wind moves 3 miles between t=0 and t=3600 s
+        on the timeline. The animation runs dt=3600 forecast seconds per 1000 ms tick here, so the arrows
+        run 3.6 forecast seconds per real ms, and every arrow follows its own air's path at that rate."""
+        pg = self._open(page[0].context, dt=3600, speed=1)
+        self._pause(pg)
+        rate = self._assert_moves_with_the_wind(pg)
+        assert rate * 1000 == pytest.approx(3600)                                   # one tick (1000 ms) = one forecast hour
+        miles = 3 * (rate * 1000) / 3600                                            # 3 mph over that hour
+        assert miles == pytest.approx(3.0)
+        pg.close()
+
+    @pytest.mark.parametrize("mult, dt, speed", [(5, 900, 1), (0.2, 3600, 2), (20, 900, 5)])
+    def test_the_multiplier_scales_that_distance_whatever_the_animation_does(self, page, mult, dt, speed):
+        pg = self._open(page[0].context, f"&windSpeed={mult}", dt=dt, speed=speed)
+        self._pause(pg)
+        timeline = pg.evaluate("window.__wind().timelineRate")
+        assert timeline == pytest.approx(dt * speed / 1000)
+        rate = self._assert_moves_with_the_wind(pg) if mult * timeline >= 0.5 else pg.evaluate("window.__wind().rate")
+        assert rate == pytest.approx(mult * timeline)                               # mult x the forecast clock's pace
+        pg.close()
+
+    def test_the_forecast_still_blends_at_the_animations_pace_whatever_the_multiplier(self, page):
+        pg = self._open(page[0].context, "&windSpeed=0.01")
+        samples = []
+        for _ in range(26):
+            samples.append(pg.evaluate("window.__wind().blend"))
+            pg.wait_for_timeout(100)
+        assert min(samples) < 0.25 and max(samples) > 0.75                         # still sweeps through each tick
+        pg.close()
+
+    def test_the_arrow_speed_setting(self, page):
+        pg = self._open(page[0].context)
+        assert pg.inner_text("#windSpeedLabel") == "1×" and _url_param(pg, "windSpeed") is None
+        assert pg.query_selector("#windSpeedAuto") is None                          # (no separate "auto" any more)
+        _click(pg, "windSpeedUp")
+        assert (_url_param(pg, "windSpeed"), pg.inner_text("#windSpeedLabel")) == ("2", "2×")
+        assert pg.evaluate("window.__wind().rate") == pytest.approx(2 * pg.evaluate("window.__wind().timelineRate"))   # at once
+        _click(pg, "windSpeedDown")
+        assert _url_param(pg, "windSpeed") is None and pg.inner_text("#windSpeedLabel") == "1×"   # 1x again: unwritten
+        _click(pg, "windSpeedDown")
+        assert (_url_param(pg, "windSpeed"), pg.inner_text("#windSpeedLabel")) == ("0.5", "0.5×")
+        _click(pg, "windSpeedDown", shift=True)                                     # Shift: a factor of ten
+        assert (_url_param(pg, "windSpeed"), pg.inner_text("#windSpeedLabel")) == ("0.05", "0.05×")
+        for _ in range(10):
+            _click(pg, "windSpeedDown")
+        assert _url_param(pg, "windSpeed") == "0.01"                               # the floor
+        for _ in range(10):
+            _click(pg, "windSpeedUp", shift=True)
+        assert (_url_param(pg, "windSpeed"), pg.inner_text("#windSpeedLabel")) == ("100", "100×")   # the ceiling
+        pg.reload(wait_until="load", timeout=90000); pg.wait_for_function("window.__wind && window.__wind().count > 20", timeout=60000)
+        assert pg.inner_text("#windSpeedLabel") == "100×"                          # kept across a reload
+        pg.close()
+
+    def test_at_a_fixed_multiplier_the_arrows_follow_the_animations_speed(self, page):
+        pg = self._open(page[0].context, "&windSpeed=2")
+        self._pause(pg)
+        before = pg.evaluate("window.__wind().rate")
+        _click(pg, "speedUp")                                                       # 1x -> 2x playback
+        assert pg.evaluate("window.__wind().rate") == pytest.approx(2 * before)
+        _click(pg, "dtDown")                                                        # 1 h -> 30 min per tick
+        assert pg.evaluate("window.__wind().rate") == pytest.approx(before)
+        pg.close()
+
+    @pytest.mark.parametrize("value", ["0", "-5", "abc", ""])
+    def test_a_bad_arrow_speed_in_the_url_means_1x(self, page, value):
+        pg = self._open(page[0].context, f"&windSpeed={value}")
+        assert pg.inner_text("#windSpeedLabel") == "1×"
+        assert pg.evaluate("window.__wind().rate") == pytest.approx(pg.evaluate("window.__wind().timelineRate"))
+        assert pg.errors == []
+        pg.close()
+
+    # ---- gusts ----------------------------------------------------------------------------------------
+
+    def test_gusts_are_off_unless_asked_for(self, page):
+        pg = self._open(page[0].context)
+        d = pg.evaluate("window.__wind()")
+        assert d["gustsShown"] is False and d["gustCount"] == 0
+        assert pg.evaluate("document.getElementById('windGusts').checked") is False and _url_param(pg, "windGusts") is None
+        pg.close()
+
+    GUST_MARGIN_MPH = 10 * 1.150779                     # a real gust: 10 kt over the sustained wind
+
+    def _chance(self, w, g, sd):
+        """P(gust >= sustained + 10 kt) from NBM's gust (mean) and its ensemble spread, as a normal."""
+        z = (math.hypot(*w) + self.GUST_MARGIN_MPH - g) / max(sd, 0.5)
+        return 0.5 * (1 - math.erf(z / math.sqrt(2)))
+
+    def test_each_arrows_chance_of_being_a_gust_comes_from_the_data_where_it_started(self, page):
+        pg = self._open(page[0].context, "&windGusts=1")
+        self._pause(pg)                                         # (the field holds still, so the start's data is still there)
+        pg.wait_for_timeout(2000)                               # (a frame already on its way when pausing lands first)
+        frame = pg.evaluate("window.__wind().frameT")
+        before = pg.evaluate("() => { const d = window.__wind(); return d.arrows.concat(d.gusts).map(a => a.id + ':' + a.gen) }")
+        pg.wait_for_timeout(6000)                               # (new arrows have started since)
+        assert pg.evaluate("window.__wind().frameT") == frame   # (the same frame all along)
+        rows = pg.evaluate("""(before) => { const old = new Set(before), d = window.__wind()
+            return d.arrows.concat(d.gusts).filter(a => a.chance !== null && !old.has(a.id + ':' + a.gen))
+            .map(a => ({ kind: a.kind, chance: a.chance, w: window.__windAt(a.spawnLon, a.spawnLat),
+                         g: window.__gustAt(a.spawnLon, a.spawnLat), sd: window.__gustSpreadAt(a.spawnLon, a.spawnLat) })) }""", before)
+        checked = 0
+        for r in rows:
+            if not r["w"] or r["g"] is None or r["sd"] is None:
+                continue
+            assert r["chance"] == pytest.approx(self._chance(r["w"], r["g"], r["sd"]), abs=1e-6)
+            checked += 1
+        assert checked >= 30
+        assert len({round(r["chance"], 2) for r in rows}) > 15                   # (a real range of odds, not one number)
+        pg.close()
+
+    def test_the_share_of_gust_arrows_matches_the_datas_chance(self, page):
+        pg = self._open(page[0].context, "&windGusts=1")
+        spawns = pg.evaluate("""() => new Promise(res => {
+          const seen = new Set(), out = [], t0 = performance.now()
+          const tick = () => {
+            const d = window.__wind()
+            for (const a of d.arrows.concat(d.gusts)) {
+              const k = a.id + ':' + a.gen
+              if (seen.has(k) || a.chance === null) continue
+              seen.add(k); out.push([a.kind, a.chance])
+            }
+            if (performance.now() - t0 > 20000) return res(out)
+            setTimeout(tick, 100)
+          }
+          tick() })""")
+        assert len(spawns) >= 250, len(spawns)
+        def check(group):
+            share = sum(k == "gust" for k, _ in group) / len(group)
+            mean = sum(c for _, c in group) / len(group)
+            sigma = math.sqrt(sum(c * (1 - c) for _, c in group)) / len(group)    # (each arrow its own coin)
+            assert abs(share - mean) <= 4 * sigma + 1e-9, (len(group), share, mean, sigma)
+        check(spawns)                                                              # overall...
+        for lo in (0.0, 0.25, 0.5, 0.75):                                          # ...and band by band
+            band = [x for x in spawns if lo <= x[1] < lo + 0.25 or (lo == 0.75 and x[1] == 1.0)]
+            if len(band) >= 30:
+                check(band)
+        pg.close()
+
+    def test_with_gusts_off_every_arrow_is_a_wind_arrow(self, page):
+        pg = self._open(page[0].context)
+        pg.wait_for_timeout(3000)
+        d = pg.evaluate("window.__wind()")
+        assert d["gustCount"] == 0 and all(a["kind"] == "wind" and a["chance"] is None for a in d["arrows"])
+        pg.close()
+
+    def test_a_gust_arrow_goes_the_winds_way_at_the_gusts_speed(self, page):
+        pg = self._open(page[0].context, "&windGusts=1")
+        pg.wait_for_function("window.__wind().gustCount > 20", timeout=30000)
+        self._pause(pg)
+        rows = pg.evaluate("""() => window.__wind().gusts.filter(a => !a.dying).map(a => {
+            const w = window.__windAt(a.lon, a.lat), g = window.__gustAt(a.lon, a.lat)
+            return { u: a.u, v: a.v, w, g } })""")
+        checked = 0
+        for r in rows:
+            if not r["w"] or r["g"] is None or math.hypot(*r["w"]) < 1:
+                continue
+            assert math.hypot(r["u"], r["v"]) == pytest.approx(r["g"], rel=1e-6, abs=1e-6)           # the gust's speed
+            turn = math.degrees(math.atan2(r["u"], r["v"]) - math.atan2(*r["w"]))
+            assert abs((turn + 180) % 360 - 180) < 1e-6                                              # the wind's direction
+            checked += 1
+        assert checked >= 50
+        pg.close()
+
+    # A gust arrow's reference path: through the same field, the wind's direction at the gust's speed.
+    GUST_REF_JS = r"""() => new Promise(res => requestAnimationFrame(() => {
+      const a = window.__wind()
+      requestAnimationFrame(() => {
+        const b = window.__wind(), before = new Map(a.gusts.map(x => [x.id + ':' + x.gen, x])), out = []
+        const MPS = 0.44704, kLat = 1 / 110540, kLon = (lat) => 1 / (111320 * Math.cos(lat * Math.PI / 180))
+        const vel = (lon, lat) => { const w = window.__windAt(lon, lat), g = window.__gustAt(lon, lat)
+          if (!w || g === null) return null; const s = Math.hypot(w[0], w[1]); return s > 1e-6 ? [w[0] / s * g, w[1] / s * g] : [0, 0] }
+        for (const x of b.gusts) {
+          const o = before.get(x.id + ':' + x.gen)
+          if (!o || o.dying || x.dying || !(x.age > o.age)) continue
+          let T = (x.age - o.age) * a.rate, lon = o.lon, lat = o.lat, ok = true
+          while (T > 1e-9 && ok) {
+            const h = Math.min(5, T), w0 = vel(lon, lat); if (!w0) { ok = false; break }
+            const mLat = lat + w0[1] * MPS * h / 2 * kLat, mLon = lon + w0[0] * MPS * h / 2 * kLon(lat)
+            const w1 = vel(mLon, mLat); if (!w1) { ok = false; break }
+            lat += w1[1] * MPS * h * kLat; lon += w1[0] * MPS * h * kLon(mLat); T -= h
+          }
+          if (ok) out.push({ start: [o.lon, o.lat], end: [x.lon, x.lat], ref: [lon, lat] })
+        }
+        res({ rate: a.rate, out })
+      })
+    }))"""
+
+    def test_gust_arrows_travel_at_the_gusts_speed(self, page):
+        pg = self._open(page[0].context, "&windGusts=1")
+        pg.wait_for_function("window.__wind().gustCount > 20", timeout=30000)
+        self._pause(pg)
+        checked = []
+        for _ in range(6):
+            r = pg.evaluate(self.GUST_REF_JS)
+            for row in r["out"]:
+                want = self._metres(row["start"], row["ref"]); got = self._metres(row["start"], row["end"])
+                dist = math.hypot(*want)
+                if dist < 20:
+                    continue
+                assert math.hypot(got[0] - want[0], got[1] - want[1]) < 0.02 * dist, row
+                checked.append(math.hypot(*got) / dist)
+            pg.wait_for_timeout(150)
+        assert len(checked) >= 100
+        pg.close()
+
+    def test_gust_arrows_are_white_with_a_dark_outline_and_wind_arrows_stay_blue(self, page):
+        pg = self._open(page[0].context, "&windGusts=1&windPause=freeze", size=(1400, 900))
+        pg.wait_for_function("window.__wind().gustCount > 20", timeout=30000)
+        self._pause(pg)
+        pg.wait_for_timeout(1500)
+        res = pg.evaluate(r"""() => {
+          const c = document.getElementById('windCanvas'), dpr = window.devicePixelRatio || 1, ctx = c.getContext('2d')
+          const d = window.__wind({ paths: true })
+          // the 3x3 pixels around a point of the line (a thin line on a sub-pixel position spreads over two)
+          const px = (x, y) => { const d = ctx.getImageData(Math.round(x * dpr) - 1, Math.round(y * dpr) - 1, 3, 3).data, out = []
+            for (let i = 0; i < 9; i++) out.push(Array.from(d.slice(i * 4, i * 4 + 4))); return out }
+          const mids = (set) => set.filter(a => a.path && a.alpha > 0.95 && a.path.length > 4).map(a => {
+            // (the curve runs through the MIDPOINTS of its path points, not the points themselves)
+            const i = Math.floor(a.path.length / 2), q = a.path[i], r = a.path[i + 1]
+            return px((q[0] + r[0]) / 2, (q[1] + r[1]) / 2) })
+          return { gust: mids(d.gusts), wind: mids(d.arrows) } }""")
+        light = lambda patch: any(p[3] > 200 and min(p[:3]) > 230 for p in patch)          # the white core is there
+        bluish = lambda patch: any(p[3] > 200 and p[2] > p[0] + 30 for p in patch)
+        assert len(res["gust"]) >= 20 and len(res["wind"]) >= 20
+        assert sum(map(light, res["gust"])) >= 0.7 * len(res["gust"])          # (an arrow crossing another can hide a few)
+        assert sum(map(bluish, res["wind"])) >= 0.7 * len(res["wind"])
+        pg.close()
+
+    def test_the_gusts_setting_switches_them_on_and_off_smoothly(self, page):
+        pg = self._open(page[0].context)
+        self._pause(pg)                 # (playing, a loaded machine's software GPU can stall frames for seconds)
+        # switch them on, and look at the gust arrows on the very first frame they exist
+        first = pg.evaluate("""() => new Promise(res => {
+          const c = document.getElementById('windGusts'); c.checked = true; c.dispatchEvent(new Event('change', {bubbles: true}))
+          const t0 = performance.now()
+          const look = () => { const g = window.__wind().gusts
+            if (g.length || performance.now() - t0 > 10000) res(g); else requestAnimationFrame(look) }   // (gives up after 10 s)
+          requestAnimationFrame(look) })""")
+        assert _url_param(pg, "windGusts") == "1"
+        assert len(first) >= 1                                                      # (they appear as arrows start afresh)
+        assert all(a["fadeIn"] <= 100 / 300 + 1e-9 for a in first), max(a["fadeIn"] for a in first)   # from nothing: one frame's step at most
+        pg.wait_for_timeout(2500)
+        assert any(a["fadeIn"] >= 1 for a in pg.evaluate("window.__wind().gusts"))
+        off_at = pg.evaluate("""() => { const c = document.getElementById('windGusts'); c.checked = false
+            c.dispatchEvent(new Event('change', {bubbles: true})); return window.__wind().clock }""")
+        assert _url_param(pg, "windGusts") is None
+        pg.wait_for_function(f"window.__wind().clock > {off_at}", timeout=30000)                   # (a frame has run)
+        going = pg.evaluate("window.__wind().gusts")
+        assert going and all(a["fadingOut"] for a in going)                                          # they fade away...
+        # ...and are gone within 2.5 s of the ARROWS' time (a fade takes at most 1.8 s), however slowly the
+        # browser happens to be producing frames
+        pg.wait_for_function(f"window.__wind().gustCount === 0 || window.__wind().clock - {off_at} > 2500", timeout=90000)
+        left = pg.evaluate("window.__wind()")
+        assert left["gustCount"] == 0, (left["clock"] - off_at, [(a["fadeOut"], a["dying"]) for a in left["gusts"][:5]])
+        assert pg.evaluate("window.__wind().count") > 20                                            # the wind arrows stay
+        pg.close()
+
+    def test_the_cursor_box_shows_the_wind_and_the_gusts(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze")
+        pg.mouse.move(600, 400); pg.wait_for_timeout(400)
+        text = pg.inner_text("#cursorReadout")
+        assert re.search(r"Wind: \d+mph\nGusts: \d+mph \(\d+%\)", text), text
+        w, g = (int(x) for x in re.findall(r"(\d+)mph", text)[:2])
+        assert g >= w                                                                                # (gusts outpace the wind)
+        pg.close()
+
+    def test_a_pin_shows_the_wind_the_gust_and_the_chance_of_a_real_gust_there(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze&pins=48.1%2C-116.4%2CHome%3B47.8%2C-116.0%2CLake")
+        self._pause(pg)
+        pg.wait_for_timeout(800)
+        checked = 0
+        for lat, lon in ((48.1, -116.4), (47.8, -116.0)):
+            where = f"{lat:.4f}, {lon:.4f}"                                                       # (each box shows its pin's coordinates)
+            text = pg.evaluate("(w) => [...document.querySelectorAll('#pins span')].map(e => e.innerText).find(t => t.includes(w))", where)
+            m = re.search(r"Wind: (\d+)mph\nGusts: (\d+)mph \((\d+)%\)", text)
+            assert m, text
+            pt = pg.evaluate("([lo, la]) => window.__readoutPoint(lo, la)", [lon, lat])              # the data the pin reads
+            assert int(m.group(1)) == round(pt["v"]) and int(m.group(2)) == round(pt["g"])
+            z = (pt["v"] + 10 * 1.150779 - pt["g"]) / max(pt["sd"], 0.5)
+            assert int(m.group(3)) == round(100 * 0.5 * (1 - math.erf(z / math.sqrt(2))))           # P(gust >= wind + 10 kt)
+            checked += 1
+        assert checked == 2
+        pg.close()
+
+    def test_off_the_wind_layer_pins_read_as_before(self, page):
+        pg = page[0]
+        text = pg.inner_text("#pins")                       # (the shared page is on air quality)
+        assert "Wind:" not in text and "Gusts:" not in text and re.search(r"Air Quality \(PM2\.5\): \d", text), text
+
+    BLUES = [(0.0, (158, 202, 225)), (0.25, (107, 174, 214)), (0.5, (66, 146, 198)), (0.75, (33, 113, 181)), (1.0, (8, 48, 107))]
+
+    def _blues(self, t):
+        t = max(0.0, min(1.0, t))
+        for (p0, c0), (p1, c1) in zip(self.BLUES, self.BLUES[1:]):
+            if p0 <= t <= p1:
+                f = (t - p0) / (p1 - p0)
+                return tuple(int(a + (b - a) * f) for a, b in zip(c0, c1))
+
+    def test_arrows_are_coloured_on_the_snowfall_blues_by_speed(self, page):
+        import weather_radar.server.app as app
+        assert [tuple(int(x) for x in re.findall(r"\d+", c)) for c in app._RAMP_BLUES[1::2]] == [c for _, c in self.BLUES]
+        pg = self._open(page[0].context, "&windPause=freeze")
+        self._pause(pg)
+        top = float(pg.inner_text("#legendMax"))
+        arrows = [a for a in pg.evaluate("window.__wind()")["arrows"] if a["rgb"]]
+        assert len(arrows) > 50
+        for a in arrows:
+            want = self._blues(math.hypot(a["u"], a["v"]) / top)
+            assert all(abs(x - y) <= 1 for x, y in zip(a["rgb"], want)), (a["rgb"], want)
+        pg.close()
+
+    def test_near_calm_arrows_are_all_but_invisible(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze")
+        self._pause(pg)
+        top = float(pg.inner_text("#legendMax"))
+        rows = []
+        for _ in range(4):                                                     # a few snapshots, for arrows at many speeds
+            rows += [a for a in pg.evaluate("window.__wind()")["arrows"] if a["alpha"] is not None and not a["dying"]]
+            pg.wait_for_timeout(1500)
+        for a in rows:
+            speed = math.hypot(a["u"], a["v"])
+            calm = self._ease(speed / top / 0.25)
+            assert a["alpha"] == pytest.approx(a["fade"] * calm, abs=1e-9)    # strength = its fade x how windy it is
+            if speed < 0.02 * top:
+                assert a["alpha"] < 0.01                                       # still air: invisible
+            if speed >= 0.25 * top:
+                assert a["alpha"] == pytest.approx(a["fade"], abs=1e-9)        # a real wind: unaffected
+        speeds = sorted(math.hypot(a["u"], a["v"]) / top for a in rows)
+        assert speeds[0] < 0.25 < speeds[-1]                                   # (both kinds were seen)
+        e = self._ease
+        assert e(0.02 / 0.25) < 0.01 and e(0.1 / 0.25) < 0.4 and e(1.0) == 1.0  # ~0 at 2% of the scale, full from 25%
+        pg.close()
+
+    SECTIONS_JS = r"""() => [...document.querySelectorAll('#panelSettings .setSection')].map(sec => ({
+        id: sec.id, title: sec.querySelector('.setHead').textContent.trim(), shown: getComputedStyle(sec).display !== 'none',
+        controls: [...sec.querySelectorAll('button[id], input[id]')].map(e => e.id) }))"""
+
+    def test_settings_for_every_layer_come_first_then_the_layers_own(self, page):
+        pg = self._open(page[0].context)
+        secs = pg.evaluate(self.SECTIONS_JS)
+        assert [x["id"] for x in secs] == ["globalSettings", "windSettings"]
+        every, wind = secs
+        assert every["title"] == "All layers" and every["shown"]
+        for c in ("speedUp", "speedDown", "dtUp", "dtDown", "pinSizeUp", "legendSizeUp", "showAreaBox", "showCursorBox",
+                  "floatScrubber", "showScaleBar", "showAttribution", "lockLayout"):
+            assert c in every["controls"], c
+        assert wind["title"] == "Wind Vectors" and wind["shown"]                     # under the layer's own name
+        assert set(wind["controls"]) == {"windLengthUp", "windLengthDown", "windHeadUp", "windHeadDown", "windSpeedUp", "windSpeedDown",
+                                         "windGusts"}
+        assert not any(c.startswith("wind") for c in every["controls"])             # no arrow settings among the global ones
+        pg.close()
+
+    def test_a_layer_without_settings_of_its_own_shows_only_the_global_ones_and_the_wind_section_returns_with_wind(self, page):
+        import weather_radar.server.app as app
+        ctx = page[0].context
+        def config(route):
+            m = re.search(r"/map/models/([^/]+)/config", route.request.url).group(1)
+            route.fulfill(body=json.dumps(app.map_model_config(m)), content_type="application/json")
+        ctx.route(re.compile(r".*/map/models/[^/]+/config.*"), config)
+        for other in ctx.pages:
+            if other.url.startswith(ORIGIN):
+                other.goto("about:blank")
+        pg = ctx.new_page()
+        pg.goto(f"{ORIGIN}/map/models/temperature/?lat={LAT}&lon={LON}&width={W}&height={H}&fixture=1", wait_until="load", timeout=45000)
+        pg.wait_for_selector("#legend", state="visible", timeout=30000)
+        shown = lambda: {x["id"]: x["shown"] for x in pg.evaluate(self.SECTIONS_JS)}
+        assert shown() == {"globalSettings": True, "windSettings": False}
+        pg.select_option("#modelSelect", "wind")
+        pg.wait_for_function("window.__wind().running", timeout=60000)
+        assert shown() == {"globalSettings": True, "windSettings": True}
+        assert pg.evaluate(self.SECTIONS_JS)[1]["title"] == "Wind Vectors"
+        pg.select_option("#modelSelect", "air-quality-pm25")
+        pg.wait_for_function("document.getElementById('legendUnits').textContent === '(AQI)'", timeout=60000)
+        assert shown() == {"globalSettings": True, "windSettings": False}
+        pg.close()
+
+    def test_the_settings_are_hidden_on_other_layers_and_kept_through_a_switch(self, page):
+        import weather_radar.server.app as app
+        ctx = page[0].context
+        def config(route):
+            m = re.search(r"/map/models/([^/]+)/config", route.request.url).group(1)
+            route.fulfill(body=json.dumps(app.map_model_config(m)), content_type="application/json")
+        ctx.route(re.compile(r".*/map/models/[^/]+/config.*"), config)
+        for other in ctx.pages:
+            if other.url.startswith(ORIGIN):
+                other.goto("about:blank")
+        pg = ctx.new_page()
+        pg.goto(f"{ORIGIN}/map/models/temperature/?lat={LAT}&lon={LON}&width={W}&height={H}&fixture=1&windLength=1.5",
+                wait_until="load", timeout=45000)
+        pg.wait_for_selector("#legend", state="visible", timeout=30000)
+        hidden = """(id) => { let el = document.getElementById(id)
+            for (; el && el.id !== 'panelSettings'; el = el.parentElement) if (getComputedStyle(el).display === 'none') return true
+            return false }"""                                                                  # (hidden by its section, not by the tab)
+        assert all(pg.evaluate(hidden, i) for i in ("windLengthUp", "windLengthLabel", "windHeadDown"))
+        pg.select_option("#modelSelect", "wind")
+        pg.wait_for_function("window.__wind().running && window.__wind().count > 20", timeout=60000)
+        assert not pg.evaluate(hidden, "windLengthUp") and pg.inner_text("#windLengthLabel") == "1.50×"
+        assert _url_param(pg, "windLength") == "1.5"
+        pg.select_option("#modelSelect", "temperature")
+        pg.wait_for_function("document.getElementById('legendUnits').textContent === '(degF)'", timeout=60000)
+        assert pg.evaluate(hidden, "windHeadUp") and _url_param(pg, "windLength") == "1.5"   # hidden again, the setting kept
+        pg.close()
+
+    @staticmethod
+    def _ease(x):                                              # what the page uses: smootherstep
+        x = max(0.0, min(1.0, x))
+        return x * x * x * (x * (x * 6 - 15) + 10)
+
+    def test_the_fade_curve_starts_and_ends_without_a_jump(self):
+        e, h = self._ease, 1e-4
+        assert (e(0), e(0.5), e(1)) == (0.0, 0.5, 1.0)
+        xs = [i / 1000 for i in range(1001)]
+        assert all(e(b) >= e(a) for a, b in zip(xs, xs[1:]))                     # only ever rises
+        assert (e(h) - e(0)) / h < 1e-6 and (e(1) - e(1 - h)) / h < 1e-6        # flat at both ends: no jump in how fast it changes
+        assert max((e(b) - e(a)) / (b - a) for a, b in zip(xs, xs[1:])) <= 1.875 + 1e-9
+
+    def test_every_arrows_strength_is_the_curve_of_its_fade_levels(self, page):
+        pg = self._open(page[0].context)
+        self._pause(pg)
+        seen = {"in": 0, "full": 0, "out": 0}
+        for _ in range(6):
+            for a in pg.evaluate("window.__wind()")["arrows"]:
+                if a["fade"] is None:
+                    continue
+                assert a["fade"] == pytest.approx(self._ease(min(a["fadeIn"], a["fadeOut"])), abs=1e-9)
+                seen["out" if a["fadingOut"] else "in" if a["fadeIn"] < 1 else "full"] += 1
+            pg.wait_for_timeout(700)
+        assert min(seen.values()) >= 5, seen                                          # arrows at every stage
+        pg.close()
+
+    # Two snapshots on consecutive animation frames, for the fade rule's frame-by-frame check.
+    FRAME_PAIR_JS = """() => new Promise(res => requestAnimationFrame(() => {
+        const a = window.__wind(); requestAnimationFrame(() => res([a, window.__wind()])) }))"""
+
+    @pytest.mark.parametrize("query, needs", [("", "distance"), ("&windSpeed=5", "cap")])
+    def test_each_frame_fades_an_arrow_by_the_fraction_of_its_length_it_moved(self, page, query, needs):
+        """The rule, exactly: per frame a fade advances by (px moved / arrow length), but by at least
+        (ms / 1800) and at most (ms / 300). At 5x many arrows are fast enough to meet the 300 ms limit."""
+        pg = self._open(page[0].context, query)
+        self._pause(pg)
+        checked = {"in": 0, "out": 0, "floor": 0, "cap": 0, "distance": 0}
+        for _ in range(12):
+            a, b = pg.evaluate(self.FRAME_PAIR_JS)
+            before = {(x["id"], x["gen"]): x for x in a["arrows"]}
+            for x in b["arrows"]:
+                o = before.get((x["id"], x["gen"]))
+                if not o or o["fade"] is None or x["fade"] is None:
+                    continue
+                ms, px = x["age"] - o["age"], x["travelled"] - o["travelled"]
+                if ms <= 0:
+                    continue
+                by_distance = px / max(x["len"], 1)
+                step = min(ms / 300, max(ms / 1800, by_distance))
+                kind = "floor" if step == ms / 1800 and by_distance < ms / 1800 else "cap" if step == ms / 300 else "distance"
+                if 0 < o["fadeIn"] < 1 and x["fadeIn"] < 1:
+                    assert x["fadeIn"] - o["fadeIn"] == pytest.approx(step, abs=1e-9), (o, x)
+                    checked["in"] += 1; checked[kind] += 1
+                if o["fadingOut"] and 0 < x["fadeOut"] < o["fadeOut"]:
+                    assert o["fadeOut"] - x["fadeOut"] == pytest.approx(step, abs=1e-9), (o, x)
+                    checked["out"] += 1; checked[kind] += 1
+            pg.wait_for_timeout(150)
+        assert checked["in"] >= 20 and checked["out"] >= 5 and checked[needs] >= 10, checked
+        pg.close()
+
+    def _fade_in_times(self, pg, ms=10000):
+        return pg.evaluate("""(ms) => new Promise(res => {
+          const t0 = performance.now(), born = new Map(), done = []
+          const tick = () => {
+            for (const a of window.__wind().arrows) {
+              const k = a.id + ':' + a.gen
+              if (!born.has(k)) born.set(k, a.fadeIn < 0.15 && !a.fadingOut ? { lo: a.len, hi: a.len, before: a.travelled } : null)   // (seen within its first 15%)
+              const b = born.get(k)
+              if (b) { b.lo = Math.min(b.lo, a.len); b.hi = Math.max(b.hi, a.len) }
+              // (it finished somewhere between the last sample before and this one: `before` .. `travelled`)
+              if (b && a.fadeIn >= 1) { born.set(k, null); done.push({ age: a.age, travelled: a.travelled, before: b.before, len: a.len, lo: b.lo, hi: b.hi }) }
+              else if (b) b.before = a.travelled
+            }
+            if (performance.now() - t0 > ms) return res(done)
+            setTimeout(tick, 30)
+          }
+          tick() })""", ms)
+
+    def test_faster_arrows_fade_in_sooner_over_about_one_arrow_length(self, page):
+        pg = self._open(page[0].context)
+        self._pause(pg)
+        done = self._fade_in_times(pg)
+        assert len(done) >= 30, len(done)
+        # The "one arrow length" outcome holds where travel, not the 1.8 s floor, sets every frame's step:
+        # arrows moving well over a body length per 1.8 s, and not so fast that the 300 ms cap applies.
+        free = [d for d in done if 400 < d["age"] < 1700 and d["travelled"] / d["age"] * 1800 > 1.5 * d["hi"]]
+        assert len(free) >= 8, len(free)
+        for d in free:
+            # one arrow length of travel (its length follows its speed, so: within the lengths it had meanwhile).
+            # It finished between two samples, so the travel at that moment lies in [before, travelled].
+            assert d["before"] <= 1.2 * d["hi"] and d["travelled"] >= 0.8 * d["lo"], d
+        rate = lambda d: d["travelled"] / d["age"]                                  # on-screen speed, px per ms
+        done.sort(key=rate)
+        third = len(done) // 3
+        slow, fast = done[:third], done[-third:]
+        med = lambda xs: sorted(xs)[len(xs) // 2]
+        assert med([d["age"] for d in fast]) < 0.75 * med([d["age"] for d in slow])  # the fast ones are in sooner
+        assert all(d["age"] <= 1800 + 120 for d in done) and all(d["age"] >= 300 - 20 for d in done)  # within the bounds (+ polling lag)
+        pg.close()
+
+    def test_frozen_and_very_slow_arrows_still_fade_in_within_the_cap(self, page):
+        for query in ("&windPause=freeze", "&windSpeed=0.01"):
+            pg = self._open(page[0].context, query)
+            self._pause(pg)
+            done = self._fade_in_times(pg, 7000)
+            assert len(done) >= 10, (query, len(done))
+            # exactly 1800 ms by the rule; seen up to a polling interval plus one (<=100 ms) frame later
+            assert all(1800 - 20 <= d["age"] <= 1800 + 120 for d in done), (query, [round(d["age"]) for d in done])
+            pg.close()
+
+    def test_panning_the_map_is_not_travel(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze")
+        self._pause(pg)
+        pg.wait_for_timeout(500)
+        before = {(a["id"], a["gen"]): a["travelled"] for a in pg.evaluate("window.__wind()")["arrows"]}
+        pg.mouse.move(700, 450); pg.mouse.down(); pg.mouse.move(520, 330, steps=12); pg.mouse.up()     # drag the map
+        pg.wait_for_timeout(300)
+        after = pg.evaluate("window.__wind()")["arrows"]
+        same = [(before[(a["id"], a["gen"])], a["travelled"]) for a in after if (a["id"], a["gen"]) in before]
+        assert len(same) >= 20
+        assert all(b == t for b, t in same)                                       # frozen arrows travelled nowhere
+        pg.close()
+
+    def test_an_arrows_strength_never_jumps_from_frame_to_frame(self, page):
+        pg = self._open(page[0].context, "&windSpeed=5")                            # (fast: many arrows at the 300 ms floor)
+        self._pause(pg)
+        traces = pg.evaluate("""() => new Promise(res => {
+          const traces = new Map(), t0 = performance.now()
+          const tick = () => {
+            for (const a of window.__wind().arrows) {
+              if (a.fade === null) continue
+              const k = a.id + ':' + a.gen
+              if (!traces.has(k)) { if (traces.size >= 60) continue; traces.set(k, []) }
+              traces.get(k).push([a.age, a.fade])
+            }
+            if (performance.now() - t0 > 6000) return res([...traces.values()])
+            setTimeout(tick, 150)
+          }
+          tick() })""")
+        steps = 0
+        for t in traces:
+            for (a0, f0), (a1, f1) in zip(t, t[1:]):
+                # the fastest a fade can go is 300 ms end to end; the curve is at most 15/8 steep
+                assert abs(f1 - f0) <= 1.875 * max(0.0, a1 - a0) / 300 + 0.03, (a0, f0, a1, f1)
+                steps += 1
+        assert steps > 100
+        pg.close()
+
+    def test_an_arrow_reaching_the_edge_of_the_data_carries_on_past_it_and_fades_away(self, page):
+        pg = self._open(page[0].context, size=(1400, 900))
+        self._pause(pg)                                         # (paused: the field holds still, the arrows still drift)
+        traces = pg.evaluate("""() => new Promise(res => {
+          const seen = new Map(), t0 = performance.now()
+          const tick = () => {
+            for (const a of window.__wind().arrows) {
+              const k = a.id + ':' + a.gen
+              if (!seen.has(k)) seen.set(k, [])
+              seen.get(k).push({ dying: a.dying, fade: a.fade, drawn: a.drawn, lon: a.lon, lat: a.lat, u: a.u, v: a.v, age: a.age,
+                                 inside: window.__windAt(a.lon, a.lat) !== null })
+            }
+            if (performance.now() - t0 > 15000) return res([...seen.values()].filter(t => t.some(x => x.dying)))
+            setTimeout(tick, 60)
+          }
+          tick() })""")
+        assert len(traces) >= 5, len(traces)                                                       # some do reach the edge
+        went_past = 0
+        for t in traces:
+            i = next(k for k, x in enumerate(t) if x["dying"])
+            if i > 0 and t[i - 1]["fade"] is not None and t[i]["fade"] is not None:
+                # no blink as it leaves: no faster than the quickest fade (300 ms end to end, curve <= 15/8 steep)
+                dt_ms = max(0.0, t[i]["age"] - t[i - 1]["age"])
+                assert abs(t[i]["fade"] - t[i - 1]["fade"]) <= 1.875 * dt_ms / 300 + 0.03
+            after = []                                         # one sample per frame (a stalled frame repeats itself)
+            for x in t[i:]:
+                if not after or x["age"] != after[-1]["age"]:
+                    after.append(x)
+            assert all(x["dying"] for x in after)
+            assert len({(round(x["u"], 9), round(x["v"], 9)) for x in after}) == 1                 # keeps its last wind...
+            moves = [(b["lon"] - a["lon"], b["lat"] - a["lat"]) for a, b in zip(after, after[1:])
+                     if (b["lon"], b["lat"]) != (a["lon"], a["lat"])]
+            if len(after) >= 3:
+                assert moves                                                                         # ...and keeps going,
+                u, v = after[0]["u"], after[0]["v"]
+                for dlon, dlat in moves:                                                            # straight along it
+                    east = dlon * 111320 * math.cos(math.radians(after[0]["lat"])); north = dlat * 110540
+                    turn = math.degrees(math.atan2(east, north) - math.atan2(u, v))
+                    assert abs((turn + 180) % 360 - 180) < 1.0
+            fades = [x["fade"] for x in after if x["fade"] is not None]
+            assert all(b <= a + 1e-9 for a, b in zip(fades, fades[1:]))                            # only ever fainter
+            went_past += any(not x["inside"] and x["drawn"] and (x["fade"] or 0) > 0.02 for x in after)
+        assert went_past >= 3, went_past                                                           # seen past the edge, still showing
+        pg.close()
+
+    def test_an_arrow_past_the_edge_is_gone_once_faded_and_starts_again_inside(self, page):
+        pg = self._open(page[0].context, size=(1400, 900))
+        self._pause(pg)
+        events = pg.evaluate("""() => new Promise(res => {
+          const last = new Map(), out = [], t0 = performance.now()
+          const tick = () => {
+            for (const a of window.__wind().arrows) {
+              const prev = last.get(a.id)
+              if (prev && prev.gen !== a.gen && prev.dying) out.push({ was: prev.fade, now_inside: window.__windAt(a.lon, a.lat) !== null })
+              last.set(a.id, { gen: a.gen, dying: a.dying, fade: a.fade })
+            }
+            if (performance.now() - t0 > 15000) return res(out)
+            setTimeout(tick, 40)
+          }
+          tick() })""")
+        assert len(events) >= 3, events
+        assert all(e["was"] is None or e["was"] < 0.1 for e in events), events                    # replaced only once (nearly) faded
+        assert all(e["now_inside"] for e in events)                                                # the new one starts in the data
+        pg.close()
+
+
+class TestWindLayerInThePage:
+    """The wind layer alongside the rest of the page: the layer switch, pins, graphs and forecasts."""
+
+    PINS = "&pins=48.1%2C-116.4%2CHome%3B47.8%2C-116.0%2CLake"
+
+    def _open(self, ctx, model="wind", extra=""):
+        import weather_radar.server.app as app
+        for other in ctx.pages:
+            if other.url.startswith(ORIGIN):
+                other.goto("about:blank")
+        def config(route):                               # the live layer switch asks the server for its config
+            m = re.search(r"/map/models/([^/]+)/config", route.request.url).group(1)
+            route.fulfill(body=json.dumps(app.map_model_config(m)), content_type="application/json")
+        ctx.route(re.compile(r".*/map/models/[^/]+/config.*"), config)
+        pg = ctx.new_page()
+        pg.errors = []
+        pg.on("pageerror", lambda e: pg.errors.append(str(e)))
+        pg.goto(f"{ORIGIN}/map/models/{model}/?lat={LAT}&lon={LON}&width={W}&height={H}&dt=3600&fixture=1{self.PINS}{extra}",
+                wait_until="load", timeout=45000)
+        pg.wait_for_selector("#legend", state="visible", timeout=30000)
+        pg.wait_for_timeout(2500)
+        return pg
+
+    def test_pins_read_the_wind_speed_in_mph(self, page):
+        pg = self._open(page[0].context)
+        text = pg.inner_text("#pins")
+        assert re.search(r"Wind: \d+mph\nGusts: \d+mph \(\d+%\)", text), text         # the wind, then the gusts and their chance
+        assert pg.errors == []
+        pg.close()
+
+    def test_the_legend_is_the_speed_scale_the_arrows_are_coloured_by(self, page):
+        pg = self._open(page[0].context)
+        assert pg.inner_text("#legendUnits") == "(mph)"
+        assert (pg.inner_text("#legendMin"), pg.inner_text("#legendMax")) == ("0.0", "30.0")
+        bar = pg.evaluate("document.getElementById('legendBar').style.background")
+        assert "rgb(158, 202, 225)" in bar and "rgb(8, 48, 107)" in bar                          # the snowfall total's blues
+        pg.close()
+
+    def test_switching_to_a_wash_stops_the_arrows_and_switching_back_restores_them(self, page):
+        pg = self._open(page[0].context)
+        assert pg.evaluate("window.__wind().running") is True
+        pg.select_option("#modelSelect", "temperature")
+        pg.wait_for_function("document.getElementById('legendUnits').textContent === '(degF)'", timeout=60000)
+        pg.wait_for_timeout(800)
+        assert pg.evaluate("window.__wind().running") is False
+        assert pg.evaluate("(() => { const c = document.getElementById('windCanvas'); return !c || c.style.display === 'none' })()")   # gone (or hidden)
+        assert pg.evaluate("window.__wind().count") == 0
+        pg.select_option("#modelSelect", "wind")
+        pg.wait_for_function("document.getElementById('legendUnits').textContent === '(mph)'", timeout=60000)
+        pg.wait_for_function("window.__wind().running && window.__wind().count > 20", timeout=60000)
+        assert pg.evaluate("document.getElementById('windCanvas').style.display") != "none"
+        assert pg.errors == []
+        pg.close()
+
+    def test_starting_on_a_wash_has_no_arrows_until_the_wind_layer_is_chosen(self, page):
+        pg = self._open(page[0].context, model="temperature")
+        assert pg.evaluate("window.__wind().running") is False and pg.evaluate("window.__wind().count") == 0
+        pg.select_option("#modelSelect", "wind")
+        pg.wait_for_function("window.__wind().running && window.__wind().count > 20", timeout=60000)
+        assert pg.errors == []
+        pg.close()
+
+    def test_a_pins_graph_is_of_the_wind_speed(self, page):
+        pg = self._open(page[0].context)
+        pg.locator('#pins span[title^="Open forecast graph"]').first.dispatch_event("click")
+        pg.wait_for_selector("#pageModal.open", timeout=5000)
+        src = pg.evaluate("document.getElementById('pageModalFrame').src")
+        from urllib.parse import urlparse, parse_qs
+        models = json.loads(parse_qs(urlparse(src).query)["models"][0])
+        assert models == {"observation": ["wind-speed"]}
+        pg.close()
+
+    def test_a_pins_forecast_is_of_the_wind_speed(self):
+        html = forecast_html("http://h/forecast/?model=wind&lat=48.1&lon=-116.4")
+        assert 'wind-speed' in html and '"vector"' not in html and "vector" not in html.split("<script", 1)[-1]
+        assert 'observation' in html
+
+    def test_the_watched_url_of_a_wind_map_pre_warms_the_speed_graphs(self):
+        from weather_radar.server import pointseries
+        url = f"{ORIGIN}/map/models/wind/?lat={LAT}&lon={LON}&width={W}&height={H}&dt=3600{self.PINS}"
+        assert {(k, a) for k, a, *_ in pointseries.targets_for_url(url)} == {("observation", "wind-speed")}

@@ -162,6 +162,7 @@ _RAMP_AQI = [
 #     bands across the 359->0 seam.
 _ACCUMULATION = "accumulation"
 _OBSERVATION = "observation"
+_VECTOR = "vector"          # a two-component field (the wind): drawn as moving arrows, not a wash
 _AQI = "aqi"  # NAQFC gridded air-quality forecast; a separate data path sampled
               # directly from GRIB2 (see lib/aqi.py + /aqi endpoints).
 
@@ -193,6 +194,9 @@ MODEL_CATALOG = {
     # Wind / sky
     "wind-speed": (_OBSERVATION, "Wind Speed", "wind-speed"),
     "wind-gust": (_OBSERVATION, "Wind Gust", "wind-gust"),
+    # The wind's speed AND direction at once, drawn as arrows that travel with it (see map.html).
+    # Its attribute is a vector layer: the east and north components, fit together (lib/nbm.VECTORS).
+    "wind": (_VECTOR, "Wind Vectors", "wind"),
     "sky-cover": (_OBSERVATION, "Sky Cover", "sky-cover"),
     # Other continuous fields
     "visibility": (_OBSERVATION, "Visibility", "visibility"),
@@ -218,6 +222,7 @@ MODEL_CATALOG = {
 # the profile default is always heatmap (see _profile).
 _RENDER_ISOBAND = "isoband"
 _RENDER_HEATMAP = "heatmap"
+_RENDER_ARROWS = "arrows"
 # Per-model heatmap opacity multiplier (applied on top of the value-driven
 # alpha, client-side). DENSE/continuous fields (temperature, humidity, sky,
 # AQI) cover essentially the WHOLE area, so at full alpha they completely
@@ -242,6 +247,9 @@ _CUSTOM_STYLE = {
     # that imply hard cloud edges. Seed step of 10% ~= one okta; auto-scaling
     # refines it.
     "sky-cover": {"contour_step": 10.0, "color_ramp": _RAMP_CLOUD, "render": _RENDER_HEATMAP, "opacity": _OPACITY_DENSE},
+    # Wind: arrows coloured by speed (mph) on the snowfall total's blues; the seed step only matters
+    # to the legend's rounding.
+    "wind": {"contour_step": 5.0, "color_ramp": _RAMP_BLUES, "render": _RENDER_ARROWS},
     # Air quality: the stepwise EPA AQI category ramp as a heatmap wash (smooth
     # field, category-colored). Rendered as heatmap because the IDW field reads
     # like Apple-style AQI shading; the stepwise ramp keeps the category colors
@@ -363,8 +371,10 @@ def _model_config(model, kind=None, step=None, render=None):
     # Overlay type: heatmap for every model now (isobands dropped), but an
     # explicit `render` override is still honored/validated.
     render_type = render or profile["render"]
-    if render_type not in (_RENDER_ISOBAND, _RENDER_HEATMAP):
+    if render_type not in (_RENDER_ISOBAND, _RENDER_HEATMAP, _RENDER_ARROWS):
         render_type = _RENDER_ISOBAND
+    if resolved_kind == _VECTOR:
+        render_type = _RENDER_ARROWS     # a vector field has no wash to fall back to
     # Contour interval seed. When the user hasn't specified `step`, the client
     # auto-scales it to the data's global range (auto_step=True).
     auto_step = step is None
@@ -543,6 +553,8 @@ def forecast(model: str, lat: float, lon: float, days: int = 7, name: str = None
     profile = _profile(model) or {**DEFAULT_PROFILE, "attribute": model}
     kind = profile["kind"]
     attribute = profile["attribute"]
+    if kind == _VECTOR:                       # a wind layer's forecast is of the wind SPEED
+        kind, attribute = _OBSERVATION, "wind-speed"
     with open(FORECAST_HTML) as f:
         template = Template(f.read())
     html = template.render({

@@ -22,6 +22,9 @@
         border-bottom: 2px solid transparent;
       }
       .ctltab.active { color: #1565c0; border-bottom-color: #1565c0; }
+      /* Settings sections: the ones for every layer, then the current layer's own. */
+      .setHead { font-size: 11px; font-weight: 700; color: #333; margin: 0 0 6px; }
+      .setSection + .setSection { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(0,0,0,0.12); }
       /* Page modal: the pin boxes' graph / forecast buttons show those pages in a
          window over the map instead of leaving it. Fills small frames (a Home
          Assistant card); a centered window on a big screen. No title bar: the page
@@ -89,8 +92,9 @@
         <span id="legendMax"></span>
       </div>
       <!-- Tabbed controls: "Controls" (play/scrubber and the contour interval) and
-           "Settings" (playback speed, time step, pin/legend size, and the toggles). The color scale above is
-           always visible; only these panels switch. -->
+           "Settings": first the settings for every layer (playback speed, time step, pin/legend size, the
+           toggles), then the current layer's own, if it has any (the Wind Vectors arrows). The color scale
+           above is always visible; only these panels switch. -->
       <div style="margin-top:8px; padding-top:6px; border-top:1px solid rgba(0,0,0,0.12);">
         <div style="display:flex; gap:4px; margin-bottom:6px;">
           <button id="tabControls" class="ctltab active">Controls</button>
@@ -134,6 +138,8 @@
 
         <!-- Settings panel (hidden until its tab is selected) -->
         <div id="panelSettings" style="display:none;">
+          <div id="globalSettings" class="setSection">
+          <div class="setHead">All layers</div>
           <div style="display:grid; grid-template-columns:1fr 22px 52px 22px; align-items:center;
               column-gap:6px; row-gap:6px;">
             <span style="font-size:11px; color:#555;">Speed</span>
@@ -193,6 +199,37 @@
             <input type="checkbox" id="lockLayout"
               style="cursor:pointer; margin:0 0 0 auto; width:22px; height:22px;">
           </label>
+          </div><!-- /globalSettings -->
+
+          <!-- Settings that belong to one kind of layer, shown under its name while it is on screen
+               (see showLayerSettings). `data-render` is the render type they apply to. -->
+          <div id="windSettings" class="setSection layerSettings" data-render="arrows" style="display:none;">
+            <div class="setHead layerSettingsTitle">Wind Vectors</div>
+            <div style="display:grid; grid-template-columns:1fr 22px 52px 22px; align-items:center;
+                column-gap:6px; row-gap:6px;">
+              <span style="font-size:11px; color:#555;">Arrow length</span>
+              <button id="windLengthDown" title="Shorter wind arrows (hold to repeat; Shift for bigger steps)" class="ctlbtn">−</button>
+              <span id="windLengthLabel" class="ctlval">1.00×</span>
+              <button id="windLengthUp" title="Longer wind arrows (hold to repeat; Shift for bigger steps)" class="ctlbtn">+</button>
+
+              <span style="font-size:11px; color:#555;">Arrow head</span>
+              <button id="windHeadDown" title="Smaller arrow heads (hold to repeat; Shift for bigger steps)" class="ctlbtn">−</button>
+              <span id="windHeadLabel" class="ctlval">0.50×</span>
+              <button id="windHeadUp" title="Larger arrow heads (hold to repeat; Shift for bigger steps)" class="ctlbtn">+</button>
+
+              <span style="font-size:11px; color:#555;">Arrow speed</span>
+              <button id="windSpeedDown" title="Slower wind arrows (1× = as far as the air moves in the forecast time shown; Shift for ×10 steps)" class="ctlbtn">−</button>
+              <span id="windSpeedLabel" class="ctlval">1×</span>
+              <button id="windSpeedUp" title="Faster wind arrows (1× = as far as the air moves in the forecast time shown; Shift for ×10 steps)" class="ctlbtn">+</button>
+            </div>
+            <label style="display:flex; align-items:center; margin-top:8px;
+                font-size:11px; color:#555; cursor:pointer;"
+                title="White, outlined arrows that travel the way the wind blows at the gusts' speed">
+              <span>Show gusts</span>
+              <input type="checkbox" id="windGusts"
+                style="cursor:pointer; margin:0 0 0 auto; width:22px; height:22px;">
+            </label>
+          </div>
         </div>
       </div>
     </div>
@@ -455,7 +492,8 @@
       const u = new URL(`/map/models/${encodeURIComponent(newModel)}/`, window.location.origin)
       for (const k of ["lat", "lon", "width", "height", "dt", "zoom", "speed",
                        "mapLat", "mapLon", "from", "to", "t", "pins", "pinBoxes", "pinSize",
-                       "legendSize", "legendLat", "legendLon", "areaBox", "cursorBox", "scaleBar", "floatScrubber", "attribution", "locked"]) {
+                       "legendSize", "legendLat", "legendLon", "areaBox", "cursorBox", "scaleBar", "floatScrubber", "attribution", "locked",
+                       "windLength", "windHead", "windPause", "windSpeed", "windGusts"]) {
         const v = new URL(window.location.href).searchParams.get(k)
         if (v !== null) u.searchParams.set(k, v)
       }
@@ -1142,16 +1180,55 @@
     // (The heatmap wash still uses IDW for continuous rendering; this readout is
     // deliberately exact so "the number under the cursor" matches the real field
     // and the legend's true max is reachable by hovering the peak cell.)
-    function sampleAt(plon, plat) {
+    // A GUST, as the National Weather Service reports one: a peak at least 10 knots over the sustained
+    // wind. The chance of one: that NBM's gust forecast (its mean `gust`, ensemble standard deviation
+    // `spread`) reaches the sustained `speed` plus that margin, taken as a normal distribution. All mph;
+    // NaN without the data. Used by the wind arrows (which become gust arrows with this chance) and by
+    // the pins and the cursor box (which show it).
+    const GUST_MARGIN_MPH = 10 * 1.150779
+    function gustChanceFrom(speed, gust, spread) {
+      if (![speed, gust, spread].every(Number.isFinite)) return NaN
+      const z = (speed + GUST_MARGIN_MPH - gust) / Math.max(spread, 0.5)    // (a tiny spread: near-certain either way)
+      return 0.5 * (1 - erf(z / Math.SQRT2))
+    }
+    // erf(x) to 1.5e-7 (Abramowitz & Stegun 7.1.26).
+    function erf(x) {
+      const sgn = x < 0 ? -1 : 1, a = Math.abs(x), t = 1 / (1 + 0.3275911 * a)
+      const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-a * a)
+      return sgn * y
+    }
+    function nearestPoint(plon, plat) {
       if (!latestPoints.length) return null
       let best = null, bestD2 = Infinity
       for (const p of latestPoints) {
         const dLon = plon - p.lon, dLat = plat - p.lat
         const d2 = dLon * dLon + dLat * dLat
-        if (d2 < bestD2) { bestD2 = d2; best = p.v }
+        if (d2 < bestD2) { bestD2 = d2; best = p }
       }
       return best
     }
+    function sampleAt(plon, plat) {
+      const p = nearestPoint(plon, plat)
+      return p ? p.v : null
+    }
+    // The value text a pin or the cursor box shows at a place. On the wind layer that is the wind and,
+    // where the data has them, the gusts ("wind: 12mph" / "gusts: 21mph"); elsewhere "<layer>: <value>".
+    function readoutHtml(plon, plat) {
+      const p = nearestPoint(plon, plat)
+      if (kind === "vector") {
+        // "Wind: 5mph" / "Gusts: 10mph (40%)": the wind, the gust, and the chance of a real gust there
+        const mph = (x) => (x === null || x === undefined || !Number.isFinite(x)) ? "—" : `${Math.round(x)}${latestUnits || "mph"}`
+        const lines = [`Wind: ${mph(p ? p.v : null)}`]
+        if (!p || p.g !== null && p.g !== undefined) {
+          const chance = p ? gustChanceFrom(p.v, p.g, p.sd) : NaN
+          lines.push(`Gusts: ${mph(p ? p.g : null)}${Number.isFinite(chance) ? ` (${Math.round(chance * 100)}%)` : ""}`)
+        }
+        return lines.join("<br>")
+      }
+      const v = p ? p.v : null
+      return `${modelLabel}: ${v === null ? "—" : `${v.toFixed(1)}${latestUnits ? " " + latestUnits : ""}`}`
+    }
+    window.__readoutPoint = (lon, lat) => nearestPoint(lon, lat)      // (what a pin there reads: for tests)
 
     function boxPolygon(ext) {
       const { w, e, s, n } = ext
@@ -1340,9 +1417,7 @@
         if (isDrawing) { readoutEl.style.display = "none"; return }
         const rect = mapContainer.getBoundingClientRect()
         const ll = map.unproject([cursorPx.x - rect.left, cursorPx.y - rect.top])
-        const v = sampleAt(ll.lng, ll.lat)
-        const valueText = v === null ? "—" : `${v.toFixed(1)}${latestUnits ? " " + latestUnits : ""}`
-        readoutText.innerHTML = `${modelLabel}: ${valueText}<br>${ll.lat.toFixed(4)}, ${ll.lng.toFixed(4)}`
+        readoutText.innerHTML = `${readoutHtml(ll.lng, ll.lat)}<br>${ll.lat.toFixed(4)}, ${ll.lng.toFixed(4)}`
         readoutEl.style.transform = `scale(${pinSize})`
         readoutEl.style.display = "block"      // (must be laid out to be measured)
         const pos = readoutPosition(cursorPx.x, cursorPx.y,
@@ -1512,6 +1587,94 @@
         applyLegendSize()
       }
 
+      // Wind arrows: their length and the size of their heads, as multipliers of the base sizes
+      // (`windLength=`, `windHead=` in the URL), stepped like the pin size. The length starts at 1x,
+      // the head at 0.5x. Shown in Settings only on the wind layer.
+      const WIND_SIZE_MIN = 0.25, WIND_SIZE_MAX = 3.0, WIND_SIZE_STEP = 0.05, WIND_SIZE_COARSE = 0.25
+      const WIND_SIZE_DEFAULT = { windLength: 1.0, windHead: 0.5 }
+      const windSizeFromUrl = (name) => {
+        const v = parseFloat(new URL(window.location.href).searchParams.get(name))
+        return Number.isFinite(v) ? Math.max(WIND_SIZE_MIN, Math.min(v, WIND_SIZE_MAX)) : WIND_SIZE_DEFAULT[name]
+      }
+      let windLength = windSizeFromUrl("windLength"), windHead = windSizeFromUrl("windHead")
+      function applyWindSizes() {
+        for (const [id, v] of [["windLengthLabel", windLength], ["windHeadLabel", windHead]]) {
+          const el = document.getElementById(id)
+          if (el) el.textContent = v.toFixed(2) + "×"
+        }
+      }
+      function setWindSize(name, value) {
+        const snapped = +(Math.round(value / WIND_SIZE_STEP) * WIND_SIZE_STEP).toFixed(2)
+        const v = Math.max(WIND_SIZE_MIN, Math.min(snapped, WIND_SIZE_MAX))
+        if (name === "windLength") windLength = v; else windHead = v
+        const u = new URL(window.location.href)
+        if (Math.abs(v - WIND_SIZE_DEFAULT[name]) < 1e-9) u.searchParams.delete(name)   // the default: not written
+        else u.searchParams.set(name, String(v))
+        history.replaceState(null, "", u.toString())
+        applyWindSizes()
+      }
+      // How far the arrows travel, as a multiple of how far the air moves in the FORECAST time shown
+      // (`windSpeed=` in the URL). At 1× an arrow in a 3 mph wind covers 3 miles while the timeline
+      // advances an hour, whatever the time step or playback speed; at 2× twice that, at 0.5× half.
+      // Stepped along a 1-2-5 ladder from 0.01× to 100×.
+      const WIND_SPEED_STEPS = []
+      for (let e = -2; e <= 2; e++) for (const m of [1, 2, 5]) {
+        const v = +(m * 10 ** e).toPrecision(1)
+        if (v >= 0.01 && v <= 100) WIND_SPEED_STEPS.push(v)
+      }
+      let windSpeedMult = (() => {
+        const v = parseFloat(new URL(window.location.href).searchParams.get("windSpeed"))
+        return Number.isFinite(v) && v > 0 ? Math.max(0.01, Math.min(v, 100)) : 1
+      })()
+      const formatMult = (v) => String(+v.toPrecision(3)) + "×"
+      function applyWindSpeed() {
+        const lbl = document.getElementById("windSpeedLabel")
+        if (lbl) {
+          lbl.textContent = formatMult(windSpeedMult)
+          lbl.title = `An arrow covers ${formatMult(windSpeedMult)} the ground its air does as the forecast time passes`
+        }
+      }
+      function setWindSpeed(v) {
+        windSpeedMult = Math.max(0.01, Math.min(v, 100))
+        const u = new URL(window.location.href)
+        if (Math.abs(windSpeedMult - 1) < 1e-9) u.searchParams.delete("windSpeed")      // 1x, the default: unwritten
+        else u.searchParams.set("windSpeed", String(windSpeedMult))
+        history.replaceState(null, "", u.toString())
+        applyWindSpeed()
+      }
+      // One step along the ladder from the current multiplier.
+      function stepWindSpeed(dir, bigStep) {
+        const from = windSpeedMult
+        const n = WIND_SPEED_STEPS.length
+        let i
+        if (dir > 0) { i = WIND_SPEED_STEPS.findIndex(x => x > from * 1.0001); if (i < 0) i = n - 1 }
+        else { i = -1; for (let k = 0; k < n; k++) if (WIND_SPEED_STEPS[k] < from / 1.0001) i = k; if (i < 0) i = 0 }
+        if (bigStep) i += dir * 2                                    // (three ladder steps = a factor of 10)
+        setWindSpeed(WIND_SPEED_STEPS[Math.max(0, Math.min(n - 1, i))])
+      }
+
+      // The arrow settings only mean something on the wind layer.
+      // Gust arrows on the wind layer (`windGusts=1` in the URL): off unless asked for.
+      let windGusts = new URL(window.location.href).searchParams.get("windGusts") === "1"
+      function setWindGusts(on) {
+        windGusts = !!on
+        const u = new URL(window.location.href)
+        if (windGusts) u.searchParams.set("windGusts", "1"); else u.searchParams.delete("windGusts")
+        history.replaceState(null, "", u.toString())
+        const cb = document.getElementById("windGusts")
+        if (cb) cb.checked = windGusts
+      }
+
+      // The current layer's own settings section (if it has one), under the layer's name.
+      function showLayerSettings() {
+        for (const el of document.querySelectorAll(".layerSettings")) {
+          const on = el.dataset.render === renderType
+          el.style.display = on ? "" : "none"
+          const title = el.querySelector(".layerSettingsTitle")
+          if (on && title) title.textContent = modelLabel
+        }
+      }
+
       function serializePins() {
         const u = new URL(window.location.href)
         if (pins.length) {
@@ -1621,7 +1784,7 @@
         const infoText = document.createElement("span")
         infoText.style.cssText = "display:block;"
         const coordStr = `${plat.toFixed(4)}, ${plon.toFixed(4)}`
-        infoText.innerHTML = `${modelLabel}: —<br>${coordStr}`
+        infoText.innerHTML = `${readoutHtml(NaN, NaN)}<br>${coordStr}`
         // Graph button: pinned (absolute) to the bottom-right corner of the
         // box, squared to the corner. The box's right/bottom padding keeps the
         // text from clipping under it.
@@ -1849,9 +2012,7 @@
           p.marker.style.left = x + "px"
           p.marker.style.top = y + "px"
 
-          const v = sampleAt(p.lon, p.lat)
-          const valueText = v === null ? "—" : `${v.toFixed(1)}${latestUnits ? " " + latestUnits : ""}`
-          p.infoText.innerHTML = `${modelLabel}: ${valueText}<br>${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}`
+          p.infoText.innerHTML = `${readoutHtml(p.lon, p.lat)}<br>${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}`
           // Box offset: either the user's dragged offset or the default
           // upper-right placement, both scaled with pinSize so the gap keeps
           // clearing the (larger) marker as the pin grows.
@@ -2261,7 +2422,8 @@
       // over the map). `opts.name` (a pin's name) becomes the graph's editable title; the
       // map's `graph.*` parameters (see graphNamespaceParams) customize every graph.
       function openGraphAt(glat, glon, opts) {
-        const models = JSON.stringify({ [kind]: [model] })
+        // (A wind layer is two components; its graph is of the wind SPEED.)
+        const models = JSON.stringify(kind === "vector" ? { observation: ["wind-speed"] } : { [kind]: [model] })
         const u = new URL("/graph/", window.location.origin)
         u.searchParams.set("models", models)
         u.searchParams.set("lat", glat.toFixed(6))
@@ -2513,6 +2675,7 @@
         // can't be mistakenly reused (the positions signature would differ
         // anyway, but free it eagerly on the known area boundary).
         _idwPlan = null
+        wind.reset()
         // Blank the raster image if it exists yet (nothing to do otherwise).
         if (heatReady) showHeatmap({ empty: true })
         showSpinner("Loading data…")
@@ -2568,7 +2731,7 @@
           console.error("model switch config fetch failed; reloading:", err)
           const u = new URL(`/map/models/${encodeURIComponent(newModel)}/`, window.location.origin)
           for (const k of ["lat", "lon", "width", "height", "dt", "zoom", "speed",
-                           "mapLat", "mapLon", "pins", "pinBoxes", "pinSize", "legendSize",
+                           "mapLat", "mapLon", "pins", "pinBoxes", "pinSize", "legendSize", "windLength", "windHead", "windPause", "windSpeed", "windGusts",
                            "legendLat", "legendLon", "areaBox", "cursorBox", "scaleBar", "floatScrubber", "attribution", "locked"]) {
             const v = new URL(window.location.href).searchParams.get(k)
             if (v !== null) u.searchParams.set(k, v)
@@ -2587,6 +2750,7 @@
         renderType = cfg.render_type
         heatmapOpacity = cfg.heatmap_opacity
         modelLabel = computeModelLabel()
+        showLayerSettings()                // (after the label: the section is titled with it)
         // Rebuild the parsed ramp stops from the new ramp — the heatmap raster
         // painter (rampRgbAt) reads these, so without this the overlay would
         // keep the PREVIOUS model's colors even though the legend bar changed.
@@ -2625,6 +2789,7 @@
         apiClient.clear()
         lastFeatures = []
         _idwPlan = null
+        wind.reset()
         if (heatReady) showHeatmap({ empty: true })
         showSpinner("Loading data…")
         try {
@@ -2682,7 +2847,10 @@
       // use, then updated in place). Linear resampling lets the GPU smoothly
       // interpolate the raster so it doesn't look blocky.
       const heatCanvas = document.createElement("canvas")
-      const heatCtx = heatCanvas.getContext("2d")
+      // A CPU canvas: the painter only writes pixels and reads them straight back as a PNG, so a
+      // GPU-backed one would make every read wait for the GPU to finish whatever else it is
+      // drawing (the wind arrows' canvas, say).
+      const heatCtx = heatCanvas.getContext("2d", { willReadFrequently: true })
       let heatReady = false  // true once the image source + layer exist
       let lastHeatCoords = null  // most recent image corner quad (for blanking)
 
@@ -2737,14 +2905,502 @@
       // (produced by normalizeFrame from either wire shape). `uom` is the
       // frame's unit; when omitted (e.g. a re-render triggered by a legend
       // change) the last known unit is reused.
-      function renderFeatures(points, uom) {
+      // ---- Wind arrows ------------------------------------------------------
+      // The wind layer ("arrows") draws small arrows that TRAVEL across the map with the wind.
+      //
+      // Each arrow is a point in lon/lat carried by the wind where it is. It moves at the wind's
+      // real ground speed in the TIMELINE's time: the animation runs `dt` forecast seconds per
+      // tick, so an arrow in a 10 mph wind covers 10 mph x the forecast time that has passed (at
+      // the default hour-per-second that is 16 km every second). A 20 mph wind is always exactly
+      // twice as fast as a 10 mph one, and the arrows speed up and slow down with the playback
+      // speed and the time step like everything else on the map. (In true real time they would
+      // be invisible: crossing a regional view takes a day.)
+      //
+      // Between two frames the wind field is blended in time, so the arrows bend smoothly with
+      // the forecast instead of changing direction once a tick. While paused they keep drifting
+      // through the frozen frame (`?windPause=freeze` stops them; so does a reduced-motion
+      // preference). Arrows are re-seeded every few seconds, and when they leave the view or the
+      // data, so their density stays even where the wind converges or spreads.
+      const WIND_MPS_PER_MPH = 0.44704
+      const WIND_SPACING_PX = 64                 // about one arrow per this many px, each way
+      const WIND_LIFE_MS = [5000, 11000]         // how long an arrow lives before it starts to fade out
+      const WIND_FADE_MS = 1800                  // the longest an arrow takes to fade in, or out
+      const WIND_FADE_MIN_MS = 300               // the quickest (however fast it travels)
+      const WIND_LEN_PX = [32, 80]               // an arrow's length, calm to the top of the scale
+      const WIND_CALM_FRACTION = 0.25            // arrows reach full strength at this fraction of the colour scale
+      const WIND_SUBSTEP_S = 120                 // forecast seconds per integration step (at most)
+      const WIND_MAX_SUBSTEPS = 64               // bound on the work per drawn frame
+      const WIND_FREEZE_WHEN_PAUSED = new URL(window.location.href).searchParams.get("windPause") === "freeze"
+      const WIND_REDUCED_MOTION = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      const wind = (() => {
+        const canvas = document.createElement("canvas")
+        canvas.id = "windCanvas"
+        canvas.style.cssText = "position:absolute;left:0;top:0;pointer-events:none"
+        const ctx = canvas.getContext("2d")
+        const rasters = new Map()   // frame epoch -> {GRID, minLon, maxLon, minLat, maxLat, u, v, vMax}, or null if unusable
+        let particles = []                             // the wind arrows
+
+        let rafId = 0, lastWall = 0
+        let frameT = null, frameWall = 0               // the frame on screen (epoch s) and when it arrived (ms)
+        let prevT = null, prevWall = 0                 // the frame before it
+        let measured = 0, measuredAt = -1e9            // forecast seconds per real ms, as the animation really runs
+        let blend = 0                                  // how far from the shown frame toward the next (0..1)
+        let clock = 0                                  // real ms the arrows have been advanced through, in all
+        const tmpA = { u: 0, v: 0 }, tmpB = { u: 0, v: 0 }, tmpC = { u: 0, v: 0 }
+        // An S-shaped 0..1 ramp (smootherstep): it starts and ends with no jump in brightness, or
+        // in how fast the brightness changes, so arrows swell in and melt away instead of blinking.
+        const ease = (x) => { x = Math.max(0, Math.min(1, x)); return x * x * x * (x * (x * 6 - 15) + 10) }
+        // Arrows fade in over the first arrow-length they travel on screen, and out over the last, so
+        // a fast arrow appears (and goes) as quickly as it moves, and every arrow is fully drawn by the
+        // time it has moved one body-length. Never quicker than WIND_FADE_MIN_MS (no popping) nor
+        // slower than WIND_FADE_MS (a slow, frozen or stopped arrow still comes and goes). Returns
+        // the fraction of a fade covered by a frame in which an arrow `len` px long moved `px` px
+        // in `ms` milliseconds.
+        const fadeStep = (px, len, ms) =>
+          Math.min(ms / WIND_FADE_MIN_MS, Math.max(ms / WIND_FADE_MS, px / Math.max(len, 1)))
+        // How strongly an arrow is faded in, 0..1: the lesser of its fade-in and its fade-out. Both
+        // only ever move one way, so an arrow never brightens again on its way out.
+        const level = (p) => Math.min(p.fadeIn, p.fadeOut)
+
+        function attach() {
+          if (canvas.isConnected) return
+          const host = map.getCanvasContainer()
+          host.insertBefore(canvas, host.children[1] || null)   // above the map, below the pins
+        }
+        function fit() {
+          // (The map's own element: its canvas container has no height of its own.)
+          const host = map.getContainer()
+          const w = host.clientWidth, h = host.clientHeight, dpr = window.devicePixelRatio || 1
+          const pw = Math.round(w * dpr), ph = Math.round(h * dpr)
+          if (canvas.width !== pw || canvas.height !== ph) {
+            canvas.width = pw; canvas.height = ph
+            canvas.style.width = w + "px"; canvas.style.height = h + "px"
+          }
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+          return { w, h }
+        }
+
+        // The east/north components of one frame on a regular lon/lat lattice (the same resampling
+        // as the heatmap), so the wind can be read anywhere by bilinear interpolation.
+        function rasterOf(vector) {
+          const fu = buildField(vector.u), fv = buildField(vector.v)
+          if (!fu || !fv || fu.GRID !== fv.GRID) return null
+          let vMax = 0
+          for (let i = 0; i < fu.values.length; i++) {
+            const s = Math.hypot(fu.values[i], fv.values[i])
+            if (s > vMax) vMax = s
+          }
+          // (the gust speed and its ensemble spread, when the data has them)
+          const fg = vector.gust ? buildField(vector.gust) : null, fs = vector.spread ? buildField(vector.spread) : null
+          const ok = (f) => f && f.GRID === fu.GRID
+          return { GRID: fu.GRID, minLon: fu.minLon, maxLon: fu.maxLon, minLat: fu.minLat, maxLat: fu.maxLat,
+                   u: fu.values, v: fv.values, g: ok(fg) && ok(fs) ? fg.values : null, sd: ok(fg) && ok(fs) ? fs.values : null, vMax }
+        }
+        // The gust speed (mph) at a place in raster r, by the same bilinear reading; NaN where unknown.
+        function sampleGust(r, lon, lat) { return sampleField(r, r.g, lon, lat) }
+        function sampleField(r, arr, lon, lat) {
+          if (!arr) return NaN
+          const G = r.GRID
+          const fx = (lon - r.minLon) / (r.maxLon - r.minLon) * (G - 1)
+          const fy = (lat - r.minLat) / (r.maxLat - r.minLat) * (G - 1)
+          if (!(fx >= 0 && fy >= 0 && fx <= G - 1 && fy <= G - 1)) return NaN
+          const x0 = Math.min(Math.floor(fx), G - 2), y0 = Math.min(Math.floor(fy), G - 2)
+          const tx = fx - x0, ty = fy - y0, i = y0 * G + x0
+          return (arr[i] * (1 - tx) + arr[i + 1] * tx) * (1 - ty) + (arr[i + G] * (1 - tx) + arr[i + G + 1] * tx) * ty
+        }
+        // The chance that the air at a place is in a real gust: that the gust reaches the sustained wind
+        // plus GUST_MARGIN_MPH, by NBM's own forecast of it, the gust speed (mean) and its ensemble
+        // standard deviation, taken as a normal distribution. NaN without the data.
+        function gustChance(r, lon, lat) {
+          const w = { u: 0, v: 0 }
+          if (!sample(r, lon, lat, w)) return NaN
+          return gustChanceFrom(Math.hypot(w.u, w.v), sampleField(r, r.g, lon, lat), sampleField(r, r.sd, lon, lat))
+        }
+        function sample(r, lon, lat, out) {
+          const G = r.GRID
+          const fx = (lon - r.minLon) / (r.maxLon - r.minLon) * (G - 1)
+          const fy = (lat - r.minLat) / (r.maxLat - r.minLat) * (G - 1)
+          if (!(fx >= 0 && fy >= 0 && fx <= G - 1 && fy <= G - 1)) return false
+          const x0 = Math.min(Math.floor(fx), G - 2), y0 = Math.min(Math.floor(fy), G - 2)
+          const tx = fx - x0, ty = fy - y0, i = y0 * G + x0
+          const u00 = r.u[i], u10 = r.u[i + 1], u01 = r.u[i + G], u11 = r.u[i + G + 1]
+          const v00 = r.v[i], v10 = r.v[i + 1], v01 = r.v[i + G], v11 = r.v[i + G + 1]
+          if (!(Number.isFinite(u00 + u10 + u01 + u11 + v00 + v10 + v01 + v11))) return false
+          out.u = (u00 * (1 - tx) + u10 * tx) * (1 - ty) + (u01 * (1 - tx) + u11 * tx) * ty
+          out.v = (v00 * (1 - tx) + v10 * tx) * (1 - ty) + (v01 * (1 - tx) + v11 * tx) * ty
+          return true
+        }
+        // The wind at a place and moment: frame A, blended toward the next frame B by `alpha`.
+        function windAt(A, B, alpha, lon, lat, out) {
+          if (!sample(A, lon, lat, out)) return false
+          if (B && alpha > 0 && sample(B, lon, lat, tmpB)) {
+            out.u += (tmpB.u - out.u) * alpha
+            out.v += (tmpB.v - out.v) * alpha
+          }
+          return true
+        }
+        // How fast and which way an arrow of `kind` moves at a place: a wind arrow with the wind; a gust
+        // arrow the way the wind blows (NBM gives gusts no direction of their own) at the gust's speed.
+        function velocityAt(kind, A, B, alpha, lon, lat, out) {
+          if (!windAt(A, B, alpha, lon, lat, out)) return false
+          if (kind !== "gust") return true
+          let g = sampleGust(A, lon, lat)
+          if (B && alpha > 0) { const gb = sampleGust(B, lon, lat); if (Number.isFinite(gb)) g += (gb - g) * alpha }
+          if (!Number.isFinite(g)) return false
+          const s = Math.hypot(out.u, out.v), f = s > 1e-6 ? Math.max(0, g) / s : 0
+          out.u *= f; out.v *= f
+          return true
+        }
+        function rasterFor(t) {
+          if (rasters.has(t)) return rasters.get(t)
+          const data = apiClient.peek(frameCacheKey(t))
+          if (!data) return null                         // not loaded yet: don't remember the miss
+          const f = normalizeFrame(data)
+          const r = f.vector ? rasterOf(f.vector) : null
+          rasters.set(t, r)
+          while (rasters.size > 6) {
+            const k = rasters.keys().next().value
+            if (k === frameT) break
+            rasters.delete(k)
+          }
+          return r
+        }
+        // Forecast seconds per real millisecond: what the animation actually runs at (measured from
+        // the frames arriving, so slow frames don't leave the arrows ahead of the timeline), or the
+        // nominal rate when it isn't playing.
+        // Forecast seconds per real millisecond that the ARROWS travel: the animation's own rate (how
+        // fast the forecast clock runs) times the chosen multiplier.
+        function arrowRate(now) {
+          return simRate(now) * windSpeedMult
+        }
+        function simRate(now) {
+          const nominal = (dt > 0 ? dt : 3600) * playbackSpeed / BASE_FRAME_INTERVAL_MS
+          if (!paused && measured > 0 && now - measuredAt < 4000) {
+            return Math.min(Math.max(measured, nominal * 0.2), nominal)
+          }
+          return nominal
+        }
+
+        function seed(p, A, stagger) {
+          const b = map.getBounds()
+          const w = Math.max(b.getWest(), A.minLon), e = Math.min(b.getEast(), A.maxLon)
+          const s = Math.max(b.getSouth(), A.minLat), n = Math.min(b.getNorth(), A.maxLat)
+          if (!(e > w && n > s)) return false
+          for (let k = 0; k < 8; k++) {
+            p.lon = w + Math.random() * (e - w)
+            p.lat = s + Math.random() * (n - s)
+            if (sample(A, p.lon, p.lat, tmpA)) {
+              p.life = WIND_LIFE_MS[0] + Math.random() * (WIND_LIFE_MS[1] - WIND_LIFE_MS[0])
+              p.age = stagger ? Math.random() * p.life : 0
+              p.fadeIn = stagger ? 1 : 0            // (the arrows there at the start are simply there)
+              p.fadeOut = 1
+              p.fadingOut = false
+              p.travelled = 0                       // screen px it has moved since it was seeded
+              p.dead = false
+              p.dying = false
+              p.gen = (p.gen || 0) + 1            // a new arrow in this slot (so it is never mistaken for the old one)
+              return true
+            }
+          }
+          return false
+        }
+
+        // The arrow's body: traced BACKWARD from its tip along the wind it is travelling in, `lenPx`
+        // screen pixels of the path that leads to where it is, so the arrow bends with its path of
+        // travel. Midpoint (second-order) steps of a few pixels keep it on the curve. Ends early where
+        // the data does (a shorter arrow there). Returns [lon, lat] points, tail first.
+        function trace(p, A, B, alpha, lenPx) {
+          // The wind along the body; past the data's edge (only an arrow that has left it gets there)
+          // the arrow's own last wind, which is what carries it out there.
+          const at = (lo, la) => windAt(A, B, alpha, lo, la, tmpC) || (p.dying && ((tmpC.u = p.u), (tmpC.v = p.v), true))
+          const z = map.getZoom()
+          const n = Math.max(4, Math.min(24, Math.round(lenPx / 5)))
+          const pts = [[p.lon, p.lat]]
+          let lon = p.lon, lat = p.lat
+          for (let k = 0; k < n; k++) {
+            // metres per screen pixel here (the map's 512 px world, scaled by latitude)
+            const stepM = (lenPx / n) * 40075016.686 * Math.cos(lat * Math.PI / 180) / (512 * Math.pow(2, z))
+            if (!at(lon, lat)) break
+            let sp = Math.hypot(tmpC.u, tmpC.v)
+            if (sp < 1e-6) break
+            const kLat = 1 / 110540, kLon = 1 / (111320 * Math.max(0.05, Math.cos(lat * Math.PI / 180)))
+            const mLat = lat - (tmpC.v / sp) * stepM * kLat / 2, mLon = lon - (tmpC.u / sp) * stepM * kLon / 2
+            if (!at(mLon, mLat)) break
+            sp = Math.hypot(tmpC.u, tmpC.v)
+            if (sp < 1e-6) break
+            lat -= (tmpC.v / sp) * stepM * kLat
+            lon -= (tmpC.u / sp) * stepM * kLon
+            pts.push([lon, lat])
+          }
+          return pts.reverse()
+        }
+
+        // Draw an arrow along screen points `sp` (tail first): a smooth curve through them, and a head
+        // at the tip aimed along the curve's last stretch (the way the wind is blowing there).
+        function arrow(sp, headPx, rgb, a, gust) {
+          const n = sp.length, tip = sp[n - 1]
+          let back = n - 2                                          // a point far enough back to aim the head by
+          while (back > 0 && Math.hypot(tip[0] - sp[back][0], tip[1] - sp[back][1]) < headPx * 0.6) back--
+          const dx = tip[0] - sp[back][0], dy = tip[1] - sp[back][1], d = Math.hypot(dx, dy) || 1
+          const ux = dx / d, uy = dy / d, wing = headPx * 0.6
+          const bx = tip[0] - ux * headPx, by = tip[1] - uy * headPx
+          ctx.globalAlpha = a
+          ctx.lineCap = "round"; ctx.lineJoin = "round"
+          ctx.beginPath()
+          ctx.moveTo(sp[0][0], sp[0][1])
+          for (let i = 1; i < n - 1; i++) {                         // through the midpoints: no corners
+            ctx.quadraticCurveTo(sp[i][0], sp[i][1], (sp[i][0] + sp[i + 1][0]) / 2, (sp[i][1] + sp[i + 1][1]) / 2)
+          }
+          ctx.lineTo(tip[0], tip[1])
+          ctx.moveTo(bx - uy * wing, by + ux * wing); ctx.lineTo(tip[0], tip[1]); ctx.lineTo(bx + uy * wing, by - ux * wing)
+          if (gust) {                                                // a gust: white, outlined in dark
+            ctx.strokeStyle = "rgba(10, 12, 24, 0.85)"; ctx.lineWidth = 3.4; ctx.stroke()
+            ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5; ctx.stroke()
+          } else {
+            ctx.strokeStyle = "rgba(10, 12, 24, 0.65)"; ctx.lineWidth = 3.6; ctx.stroke()  // a halo, so it reads on any map
+            ctx.strokeStyle = rgb; ctx.lineWidth = 1.9; ctx.stroke()
+          }
+          ctx.globalAlpha = 1
+        }
+
+        function step(now) {
+          rafId = requestAnimationFrame(step)
+          const elapsed = Math.min(Math.max(now - lastWall, 0), 100)
+          lastWall = now
+          clock += elapsed
+          const { w, h } = fit()
+          ctx.clearRect(0, 0, w, h)
+          const A = frameT !== null ? rasterFor(frameT) : null
+          if (!A) return
+          const stepS = dt > 0 ? dt : 3600
+          const R = simRate(now)
+          let B = null, alpha = 0
+          if (!paused && (windowEnd === null || frameT + stepS <= windowEnd)) {
+            B = rasterFor(frameT + stepS)
+            if (B) alpha = Math.min(1, Math.max(0, (now - frameWall) * R / stepS))
+          }
+          blend = alpha
+          const drifting = !WIND_REDUCED_MOTION && !(paused && WIND_FREEZE_WHEN_PAUSED)
+          const simS = drifting ? elapsed * arrowRate(now) : 0           // (the field's blend above keeps the animation's rate)
+
+          const want = Math.max(24, Math.min(1400, Math.round(w * h / (WIND_SPACING_PX * WIND_SPACING_PX))))
+          while (particles.length < want) particles.push({ lon: 0, lat: 0, age: 0, life: 1, u: 0, v: 0, dead: true, fresh: true })
+          if (particles.length > want) particles.length = want
+
+          const { cMin, cMax, cSpan } = colorScale(0, A.vMax)
+          const subs = simS > 0 ? Math.min(WIND_MAX_SUBSTEPS, Math.max(1, Math.ceil(simS / WIND_SUBSTEP_S))) : 0
+          const subS = subs ? simS / subs : 0
+          const zoom = map.getZoom()
+          let moved = 0
+          // One routine moves, fades and draws an arrow of either kind (p.kind: "wind" or "gust").
+          const advance = (p) => {
+            let kind
+            moved = 0
+            if (p.dead || (!WIND_REDUCED_MOTION && p.fadingOut && p.fadeOut <= 0)) {
+              if (!seed(p, A, p.fresh)) { p.dead = true; return }
+              p.fresh = false
+              // Its role for life: a gust arrow with the chance, where it starts, that the air there is in
+              // a real gust (by the data), while gusts are shown; otherwise a wind arrow.
+              const chance = windGusts && A.g ? gustChance(A, p.lon, p.lat) : NaN
+              p.chance = Number.isFinite(chance) ? chance : null
+              p.kind = p.chance !== null && Math.random() < p.chance ? "gust" : "wind"
+              p.spawnLon = p.lon; p.spawnLat = p.lat
+            }
+            kind = p.kind || "wind"
+            let k = 0                                                         // steps taken in the data this frame
+            const toLat = (m) => m / 110540, toLon = (m, lat) => m / (111320 * Math.max(0.05, Math.cos(lat * Math.PI / 180)))
+            if (!p.dying) {
+              // Carried by the wind, in forecast time. Midpoint (second-order) steps: each one moves by
+              // the wind HALFWAY along it, so a slow frame (a long step) still follows the wind's curves
+              // instead of overshooting them. A step that would leave the data isn't taken here: the
+              // arrow carries on past the edge below, and fades out.
+              let ok = velocityAt(kind, A, B, alpha, p.lon, p.lat, tmpA)
+              const startOk = ok                                              // (tmpA = the wind where it is)
+              moved = 0                                                       // metres, this frame
+              for (; k < subs && ok; k++) {
+                const h = WIND_MPS_PER_MPH * subS
+                const mLat = p.lat + toLat(tmpA.v * h / 2), mLon = p.lon + toLon(tmpA.u * h / 2, p.lat)
+                if (!velocityAt(kind, A, B, alpha, mLon, mLat, tmpC)) { ok = false; break }
+                const lat = p.lat + toLat(tmpC.v * h), lon = p.lon + toLon(tmpC.u * h, mLat)
+                if (!velocityAt(kind, A, B, alpha, lon, lat, tmpA)) { ok = false; break }
+                p.lat = lat; p.lon = lon
+                moved += Math.hypot(tmpC.u, tmpC.v) * h
+              }
+              if (ok) { p.u = tmpA.u; p.v = tmpA.v }
+              else if (!WIND_REDUCED_MOTION) {
+                // (a failed step leaves tmpA as the wind at the last point reached: what it carries on with,
+                // even for an arrow whose very first step leaves the data)
+                if (startOk) { p.u = tmpA.u; p.v = tmpA.v }
+                p.dying = true                     // leaving the data: carry on past its edge, fading out
+                p.fadingOut = true
+                p.fadeOut = Math.min(p.fadeOut, p.fadeIn)
+              } else { p.dead = true; return }
+            }
+            if (p.dying && subs > k) {
+              // Past the data's edge there is no wind to steer by: the arrow keeps the last wind it had,
+              // in a straight line, for the rest of this frame (and every frame after) while it fades.
+              const h = WIND_MPS_PER_MPH * subS * (subs - k)
+              p.lat += toLat(p.v * h)
+              p.lon += toLon(p.u * h, p.lat)
+              moved += Math.hypot(p.u, p.v) * h
+            }
+            if (!WIND_REDUCED_MOTION) p.age += elapsed
+            const speed = Math.hypot(p.u, p.v)
+            const t = Math.max(0, Math.min(1, (speed - cMin) / cSpan))
+            const base = WIND_LEN_PX[0] + (WIND_LEN_PX[1] - WIND_LEN_PX[0]) * t   // the default length for this speed
+            const len = base * windLength
+            const headPx = Math.min(14, 6 + base * 0.1) * windHead             // (the head doesn't grow with the length setting)
+            const pt = map.project([p.lon, p.lat])                             // the arrow's tip
+            const out = len + 8                                                // wholly off the view: re-seed (unseen)
+            if (pt.x < -out || pt.y < -out || pt.x > w + out || pt.y > h + out) { p.dead = true; p.path = null; return }
+            if (!WIND_REDUCED_MOTION) {
+              // the distance moved this frame, in screen px (metres / metres-per-pixel at this zoom)
+              const px = moved / (40075016.686 * Math.cos(p.lat * Math.PI / 180) / (512 * Math.pow(2, zoom)))
+              p.travelled += px
+              const stepF = fadeStep(px, len, elapsed)
+              if (p.fadeIn < 1) p.fadeIn = Math.min(1, p.fadeIn + stepF)
+              if (!p.fadingOut && p.age >= p.life) { p.fadingOut = true; p.fadeOut = Math.min(p.fadeOut, p.fadeIn) }
+              if (p.fadingOut) p.fadeOut = Math.max(0, p.fadeOut - stepF)
+            }
+            const [r, g, b] = rampRgbAt(t)
+            const fade = WIND_REDUCED_MOTION ? 1 : ease(level(p))
+            // An arrow is only as strong as its wind: nothing in still air, rising smoothly to full
+            // strength a quarter of the way up the colour scale. So near-calm arrows are all but
+            // invisible, and an arrow drifting through a lull dims and returns instead of blinking.
+            const calm = ease(Math.max(0, speed) / Math.max(cMax, 1e-6) / WIND_CALM_FRACTION)
+            const strength = fade * calm
+            p.fade = fade; p.alpha = strength; p.rgb = [r | 0, g | 0, b | 0]; p.len = len; p.head = headPx; p.path = null
+            if (strength < 0.004) return                                   // (invisible anyway)
+            const geo = trace(p, A, B, alpha, len)
+            const sp = geo.map(q => { const s = map.project(q); return [s.x, s.y] })
+            if (sp.length < 2) return
+            p.path = sp; p.geo = geo
+            arrow(sp, headPx, `rgb(${r | 0}, ${g | 0}, ${b | 0})`, strength, kind === "gust")
+          }
+          // Gusts switched off: the gust arrows out there fade away by the usual rule (with reduced motion,
+          // where nothing fades, they simply go), and come back as wind arrows.
+          if (!windGusts) {
+            for (const p of particles) {
+              if (p.kind !== "gust" || p.dead) continue
+              if (WIND_REDUCED_MOTION) p.dead = true
+              else if (!p.fadingOut) { p.fadingOut = true; p.fadeOut = Math.min(p.fadeOut, p.fadeIn) }
+            }
+          }
+          for (const p of particles) if (p.kind === "gust") advance(p)      // (drawn first: the wind arrows sit on top)
+          for (const p of particles) if (p.kind !== "gust") advance(p)
+        }
+
+        return {
+          // Show a new frame (the one the timeline is on). Returns the extent of its field, or null.
+          setFrame(t, vector) {
+            const now = performance.now()
+            const stepS = dt > 0 ? dt : 3600
+            if (prevT !== null && frameT !== null && t - frameT === stepS && now - frameWall > 5 && now - frameWall < 8000) {
+              const m = stepS / (now - frameWall)
+              measured = measured ? 0.5 * measured + 0.5 * m : m
+              measuredAt = now
+            }
+            prevT = frameT
+            const r = vector ? rasterOf(vector) : null
+            rasters.set(t, r)
+            frameT = t; frameWall = now
+            return r ? { w: r.minLon, e: r.maxLon, s: r.minLat, n: r.maxLat } : null
+          },
+          start() {
+            attach()
+            canvas.style.display = ""
+            if (!rafId) { lastWall = performance.now(); rafId = requestAnimationFrame(step) }
+          },
+          stop() {
+            if (rafId) { cancelAnimationFrame(rafId); rafId = 0 }
+            canvas.style.display = "none"
+            particles = []
+            // Give the canvas back entirely (its pixels, and its place in the page): a big 2D
+            // canvas left behind slows the heatmap painter's readback on every other layer.
+            canvas.width = canvas.height = 0
+            canvas.remove()
+          },
+          reset() { rasters.clear(); frameT = prevT = null; measured = 0; particles = [] },
+          // The wind (east, north; mph) at a place in the frame on screen, or null.
+          windAt(lon, lat) {
+            const A = frameT !== null ? rasterFor(frameT) : null
+            const o = { u: 0, v: 0 }
+            return A && sample(A, lon, lat, o) ? [o.u, o.v] : null
+          },
+          // The gust speed (mph) there, its spread, and the chance of a real gust there; or null.
+          gustAt(lon, lat) {
+            const A = frameT !== null ? rasterFor(frameT) : null
+            const g = A ? sampleGust(A, lon, lat) : NaN
+            return Number.isFinite(g) ? g : null
+          },
+          gustSpreadAt(lon, lat) {
+            const A = frameT !== null ? rasterFor(frameT) : null
+            const v = A ? sampleField(A, A.sd, lon, lat) : NaN
+            return Number.isFinite(v) ? v : null
+          },
+          gustChanceAt(lon, lat) {
+            const A = frameT !== null ? rasterFor(frameT) : null
+            const v = A ? gustChance(A, lon, lat) : NaN
+            return Number.isFinite(v) ? v : null
+          },
+          // What a test (or a curious console) can read: the arrows now alive and the clock they follow.
+          debug(opts) {
+            const withPaths = !!(opts && opts.paths)        // (each arrow's drawn path: big, so only on request)
+            const now = performance.now()
+            const list = (set) => {
+            const arrows = []
+            set.forEach((p, id) => {
+              if (p.dead) return
+              const pt = map.project([p.lon, p.lat])
+              arrows.push({ id, gen: p.gen, lon: p.lon, lat: p.lat, u: p.u, v: p.v, age: p.age, life: p.life,
+                            dying: !!p.dying, drawn: !!p.path, fade: p.fade === undefined ? null : p.fade,
+                            fadeIn: p.fadeIn, fadeOut: p.fadeOut, fadingOut: !!p.fadingOut, travelled: p.travelled || 0,
+                            alpha: p.alpha === undefined ? null : p.alpha, rgb: p.rgb || null, len: p.len || 0, head: p.head || 0,
+                            path: withPaths ? p.path || null : undefined, geo: withPaths && p.path ? p.geo : undefined,
+                            kind: p.kind || "wind", chance: p.chance === undefined ? null : p.chance,
+                            spawnLon: p.spawnLon, spawnLat: p.spawnLat,
+                            x: pt.x, y: pt.y })
+            })
+            return arrows
+            }
+            const all = list(particles)                       // (ids are slots in the one set of arrows)
+            const arrows = all.filter(a => a.kind !== "gust"), gusts = all.filter(a => a.kind === "gust")
+            return { running: !!rafId, frameT, clock, rate: arrowRate(now), timelineRate: simRate(now), blend, count: arrows.length, arrows,
+                     gustsShown: windGusts, gustCount: gusts.length, gusts }
+          },
+        }
+      })()
+      window.__wind = (opts) => wind.debug(opts)
+      window.__windAt = (lon, lat) => wind.windAt(lon, lat)
+      window.__gustAt = (lon, lat) => wind.gustAt(lon, lat)
+      window.__gustSpreadAt = (lon, lat) => wind.gustSpreadAt(lon, lat)
+      window.__gustChanceAt = (lon, lat) => wind.gustChanceAt(lon, lat)
+
+      // Draw the wind layer for a frame: the legend (the speed scale the arrows are coloured by)
+      // and the arrows themselves. `frame` is the normalized frame with its `vector` (absent on a
+      // plain re-render, e.g. after the legend changed, where the arrows already show it).
+      function renderWind(points, frame, frameTime) {
+        let vMax = 0
+        for (const p of points) if (p.v > vMax) vMax = p.v
+        updateLegend(0, vMax, lastUnits)
+        if (frame && frameTime !== undefined) {
+          const extent = wind.setFrame(frameTime, frame.vector)
+          if (extent) lastFieldExtent = extent
+        }
+        wind.start()
+      }
+
+      function renderFeatures(points, uom, frame, frameTime) {
         lastFeatures = points
         if (uom !== undefined) lastUnits = uom
         latestPoints = points.filter(p => Number.isFinite(p.v))
         latestUnits = points.length ? (lastUnits || "") : ""
 
-        // Heatmap wash (the only overlay now; isobands/contours were dropped).
-        const info = buildHeatmap(points)
+        // The wind is arrows on the map; every other layer is a heatmap wash (isobands/contours
+        // were dropped).
+        if (renderType === "arrows") renderWind(points, frame, frameTime)
+        else wind.stop()
+        const info = renderType === "arrows" ? null : buildHeatmap(points)
         if (info) {
           showHeatmap(info)
           updateLegend(info.vMin, info.vMax, info.units)
@@ -2862,6 +3518,7 @@
           waitFor,
           releaseKey,
           has: (key) => cache.has(key),
+          peek: (key) => cache.get(key),
           clear: () => { cache.clear(); inflight.clear(); releaseWaiters() },
           size: () => cache.size,
         }
@@ -2886,6 +3543,30 @@
       // lat slot) so rendering is unchanged — this is purely a payload slimming.
       function normalizeFrame(data) {
         if (!data) return { points: [], uom: "" }
+        if (kind === "vector" && Array.isArray(data.vals) && Array.isArray(data.coords)) {
+          // The wind: the lattice is listed k times and a frame holds the EAST values, the NORTH values
+          // and (k = 4) the GUST speeds and their ensemble SPREAD. k is how often the lattice repeats (its
+          // points are distinct). `points` carry the speed (what the legend shows) and the gust (for the
+          // pins); `vector` keeps the components, which the arrows are moved by.
+          const co = data.coords, len = co.length
+          const same = (a, b) => a && b && a[0] === b[0] && a[1] === b[1]
+          const repeats = (k) => len % k === 0 && len >= k && [...Array(k - 1)].every((_, j) => same(co[0], co[(j + 1) * len / k]))
+          const k = repeats(4) ? 4 : 2
+          const n = Math.floor(len / k)
+          const pts = [], us = [], vs = [], gs = [], sds = []
+          for (let i = 0; i < n; i++) {
+            const u = data.vals[i], v = data.vals[n + i]
+            const g = k === 4 ? data.vals[2 * n + i] : null, sd = k === 4 ? data.vals[3 * n + i] : null
+            if (!Number.isFinite(u) || !Number.isFinite(v)) continue
+            const c = co[i]
+            pts.push({ lon: c[0], lat: c[1], v: Math.hypot(u, v), g: Number.isFinite(g) ? g : null, sd: Number.isFinite(sd) ? sd : null })
+            us.push({ lon: c[0], lat: c[1], v: u })
+            vs.push({ lon: c[0], lat: c[1], v: v })
+            if (Number.isFinite(g) && Number.isFinite(sd)) { gs.push({ lon: c[0], lat: c[1], v: g }); sds.push({ lon: c[0], lat: c[1], v: sd }) }
+          }
+          const full = gs.length === us.length
+          return { points: pts, uom: data.uom || "", vector: { u: us, v: vs, gust: full ? gs : null, spread: full ? sds : null } }
+        }
         if (Array.isArray(data.vals) && Array.isArray(data.coords)) {
           const pts = []
           const co = data.coords, vs = data.vals
@@ -2986,7 +3667,7 @@
         if (seq !== frameSeq) return false        // a newer frame was requested
         if (!data) return false                   // fill superseded / aborted
         const frame = normalizeFrame(data)
-        renderFeatures(frame.points, frame.uom)
+        renderFeatures(frame.points, frame.uom, frame, time)
         syncTimeSlider(time)
         return true
       }
@@ -3944,6 +4625,10 @@
         ["pinSizeDown", -1, () => pinSize, setPinSize, PIN_SIZE_STEP, PIN_SIZE_COARSE],
         ["legendSizeUp", +1, () => legendSize, setLegendSize, LEGEND_SIZE_STEP, LEGEND_SIZE_COARSE],
         ["legendSizeDown", -1, () => legendSize, setLegendSize, LEGEND_SIZE_STEP, LEGEND_SIZE_COARSE],
+        ["windLengthUp", +1, () => windLength, (v) => setWindSize("windLength", v), WIND_SIZE_STEP, WIND_SIZE_COARSE],
+        ["windLengthDown", -1, () => windLength, (v) => setWindSize("windLength", v), WIND_SIZE_STEP, WIND_SIZE_COARSE],
+        ["windHeadUp", +1, () => windHead, (v) => setWindSize("windHead", v), WIND_SIZE_STEP, WIND_SIZE_COARSE],
+        ["windHeadDown", -1, () => windHead, (v) => setWindSize("windHead", v), WIND_SIZE_STEP, WIND_SIZE_COARSE],
       ].forEach(([id, dir, get, set, fine, coarse]) => {
         const btn = document.getElementById(id)
         const bump = (shift) => set(get() + dir * (shift ? coarse : fine))
@@ -3965,6 +4650,20 @@
       setDt(dt) // initialize the dt label
       applyPinSize() // initialize the pin-size label (and size any restored pins)
       applyLegendSize() // initialize the legend-size label + scale
+      applyWindSizes()  // the arrow length / head labels
+      applyWindSpeed()
+      ;(function setupWindGusts() {
+        const cb = document.getElementById("windGusts")
+        cb.checked = windGusts
+        cb.addEventListener("pointerdown", (e) => e.stopPropagation())
+        cb.addEventListener("change", (e) => { e.stopPropagation(); setWindGusts(cb.checked) })
+      })()
+      for (const [id, dir] of [["windSpeedUp", +1], ["windSpeedDown", -1]]) {
+        const btn = document.getElementById(id)
+        btn.addEventListener("pointerdown", (e) => e.stopPropagation())
+        btn.addEventListener("click", (e) => { e.stopPropagation(); stepWindSpeed(dir, e.shiftKey) })
+      }
+      showLayerSettings()
 
       // "Show area box" checkbox: reflects/controls the area-outline layer's
       // visibility (persisted via ?areaBox=0). Initialize from state, apply to
