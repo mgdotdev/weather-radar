@@ -2705,6 +2705,47 @@ class TestWindLayerInThePage:
         pg.wait_for_timeout(2500)
         return pg
 
+    def test_a_slow_stream_from_the_layer_left_behind_cannot_blank_the_layer_switched_back_to(self, page):
+        """A fill that finishes after a layer switch must not mark the new layer's frames empty. (The real
+        server keeps a stream open after its last frame while it saves what it computed; switching layers
+        in that moment once left the wind layer with empty frames: no arrows, and pins with no data.)"""
+        import weather_radar.server.app as app
+        ctx = page[0].context
+        for other in ctx.pages:
+            if other.url.startswith(ORIGIN):
+                other.goto("about:blank")
+        def config(route):
+            m = re.search(r"/map/models/([^/]+)/config", route.request.url).group(1)
+            route.fulfill(body=json.dumps(app.map_model_config(m)), content_type="application/json")
+        ctx.route(re.compile(r".*/map/models/[^/]+/config.*"), config)
+        pg = ctx.new_page()
+        # temperature's frames all arrive at once, but its stream stays open 4 s more before it ends
+        pg.add_init_script("""(() => { const f = window.fetch
+          window.fetch = async (...a) => { const r = await f(...a)
+            if (!String(a[0]).includes('/api/models/temperature/type/series/stream') || !r.body) return r
+            const data = new Uint8Array(await r.arrayBuffer())
+            const body = new ReadableStream({ start(c) { c.enqueue(data); setTimeout(() => c.close(), 4000) } })
+            return new Response(body, { status: r.status, headers: r.headers }) } })()""")
+        pg.goto(f"{ORIGIN}/map/models/wind/?lat={LAT}&lon={LON}&width={W}&height={H}&dt=3600&fixture=1{self.PINS}",
+                wait_until="load", timeout=45000)
+        pg.wait_for_function("window.__wind && window.__wind().count > 20", timeout=60000)
+        pg.select_option("#modelSelect", "temperature")
+        pg.wait_for_function("document.getElementById('legendUnits').textContent === '(degF)'", timeout=60000)
+        pg.wait_for_timeout(5500)                                                  # (temperature settled)
+        _click(pg, "dtDown")                                                       # a new temperature fill, its stream held open
+        pg.wait_for_timeout(500)
+        pg.select_option("#modelSelect", "wind")                                   # ...switched away from mid-stream
+        pg.wait_for_function("document.getElementById('legendUnits').textContent === '(mph)'", timeout=60000)
+        pg.wait_for_timeout(1500)
+        readings = []
+        for _ in range(30):                                                         # 15 s of playback through the frames
+            readings.append(pg.evaluate("[...document.querySelectorAll('#pins span')].map(e => e.innerText).find(t => t.includes('48.1000'))"))
+            pg.wait_for_timeout(500)
+        blank = [r for r in readings if r and "Wind: —" in r]
+        assert not blank, f"{len(blank)} of {len(readings)} readings had no data: {blank[0]!r}"
+        assert any(re.search(r"Wind: \d+mph", r or "") for r in readings)
+        pg.close()
+
     def test_pins_read_the_wind_speed_in_mph(self, page):
         pg = self._open(page[0].context)
         text = pg.inner_text("#pins")

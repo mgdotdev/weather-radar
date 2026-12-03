@@ -2664,6 +2664,7 @@
         // the animation tick (it keeps looping but won't render) until the new
         // area is ready, so we don't need to pause/resume playback.
         loadGeneration += 1
+        fillToken += 1; stopFill()       // (supersede the fill in flight: it belonged to what was on screen before)
         loading = true
         // New area: drop the previous area's cached API responses so the
         // client cache doesn't grow unbounded or serve stale frames.
@@ -2785,6 +2786,7 @@
         windowStart = null; windowEnd = null
         scrubberReady = false
         loadGeneration += 1
+        fillToken += 1; stopFill()       // (supersede the fill in flight: it belonged to what was on screen before)
         loading = true
         apiClient.clear()
         lastFeatures = []
@@ -3745,6 +3747,9 @@
         // Supersede any in-flight fill immediately (single-flight).
         const myToken = ++fillToken
         const gen = loadGeneration
+        // This fill's cache keys, for the layer and area it was started for: a stream that ends after a
+        // layer switch (or a new area) must never write into the new layer's cache.
+        const keyOf = ((prefix) => (t) => prefix + t)(frameCacheKey(""))
         stopFill()
 
         if (forecastStart === null || forecastEnd === null) return
@@ -3846,6 +3851,7 @@
         // batch). On completion, any still-missing one is negative-cached as
         // empty so it isn't re-requested forever.
         const targetTimes = uncached.slice()
+        const stale = () => gen !== loadGeneration                     // (the layer or area has changed since)
 
         fillActive = true
         ;(async () => {
@@ -3926,7 +3932,7 @@
                 vals[i] = (iv === sentinel) ? null : (iv / scale + offset)
               }
               const rec = { time: epoch, uom: gridUom, coords: gridCoords, vals }
-              apiClient.put(frameCacheKey(epoch), rec)
+              apiClient.put(keyOf(epoch), rec)
             }
 
             for (;;) {
@@ -3945,7 +3951,7 @@
           } finally {
             if (myToken === fillToken) {
               fillActive = false
-              if (completed) {
+              if (completed && !stale()) {
                 // NEGATIVE-CACHE skipped frames (only on a fully-read stream,
                 // never on abort/supersede — an aborted sweep hasn't proven
                 // those frames empty). The server omits a frame when it has no
@@ -3957,7 +3963,7 @@
                 // the slot filled: the contiguous-run logic skips it and
                 // loadFrame renders an empty frame. Correct for ALL kinds.
                 for (const t of targetTimes) {
-                  const k = frameCacheKey(t)
+                  const k = keyOf(t)
                   if (!apiClient.has(k)) {
                     apiClient.put(k, { type: "FeatureCollection", features: [] })
                   }
@@ -3966,7 +3972,7 @@
                 // Aborted/superseded: just release waiters so a parked
                 // loadFrame doesn't hang; do NOT negative-cache.
                 for (const t of targetTimes) {
-                  const k = frameCacheKey(t)
+                  const k = keyOf(t)
                   if (!apiClient.has(k)) apiClient.releaseKey(k)
                 }
               }
