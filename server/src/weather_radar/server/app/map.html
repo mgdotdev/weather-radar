@@ -224,7 +224,7 @@
             </div>
             <label style="display:flex; align-items:center; margin-top:8px;
                 font-size:11px; color:#555; cursor:pointer;"
-                title="White, outlined arrows that travel the way the wind blows at the gusts' speed">
+                title="Gust arrows: coloured by the gust's speed on the wind's scale (so darker than the wind's), travelling the way the wind blows">
               <span>Show gusts</span>
               <input type="checkbox" id="windGusts"
                 style="cursor:pointer; margin:0 0 0 auto; width:22px; height:22px;">
@@ -3139,7 +3139,7 @@
 
         // Draw an arrow along screen points `sp` (tail first): a smooth curve through them, and a head
         // at the tip aimed along the curve's last stretch (the way the wind is blowing there).
-        function arrow(sp, headPx, rgb, a, gust) {
+        function arrow(sp, headPx, rgb, a) {
           const n = sp.length, tip = sp[n - 1]
           let back = n - 2                                          // a point far enough back to aim the head by
           while (back > 0 && Math.hypot(tip[0] - sp[back][0], tip[1] - sp[back][1]) < headPx * 0.6) back--
@@ -3155,13 +3155,10 @@
           }
           ctx.lineTo(tip[0], tip[1])
           ctx.moveTo(bx - uy * wing, by + ux * wing); ctx.lineTo(tip[0], tip[1]); ctx.lineTo(bx + uy * wing, by - ux * wing)
-          if (gust) {                                                // a gust: white, outlined in dark
-            ctx.strokeStyle = "rgba(10, 12, 24, 0.85)"; ctx.lineWidth = 3.4; ctx.stroke()
-            ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5; ctx.stroke()
-          } else {
-            ctx.strokeStyle = "rgba(10, 12, 24, 0.65)"; ctx.lineWidth = 3.6; ctx.stroke()  // a halo, so it reads on any map
-            ctx.strokeStyle = rgb; ctx.lineWidth = 1.9; ctx.stroke()
-          }
+          // Every arrow, wind or gust, is its colour on the scale, outlined in black so it reads on any
+          // map. (A gust is told by its colour, further up the scale, and by its speed.)
+          ctx.strokeStyle = "#000000"; ctx.lineWidth = 3.6; ctx.stroke()
+          ctx.strokeStyle = rgb; ctx.lineWidth = 1.9; ctx.stroke()
           ctx.globalAlpha = 1
         }
 
@@ -3248,6 +3245,8 @@
             }
             if (!WIND_REDUCED_MOTION) p.age += elapsed
             const speed = Math.hypot(p.u, p.v)
+            // where it sits on the colour scale (the wind's): a gust faster than the scale's top takes the
+            // top colour, as it takes the longest length
             const t = Math.max(0, Math.min(1, (speed - cMin) / cSpan))
             const base = WIND_LEN_PX[0] + (WIND_LEN_PX[1] - WIND_LEN_PX[0]) * t   // the default length for this speed
             const len = base * windLength
@@ -3277,7 +3276,7 @@
             const sp = geo.map(q => { const s = map.project(q); return [s.x, s.y] })
             if (sp.length < 2) return
             p.path = sp; p.geo = geo
-            arrow(sp, headPx, `rgb(${r | 0}, ${g | 0}, ${b | 0})`, strength, kind === "gust")
+            arrow(sp, headPx, `rgb(${r | 0}, ${g | 0}, ${b | 0})`, strength)
           }
           // Gusts switched off: the gust arrows out there fade away by the usual rule (with reduced motion,
           // where nothing fades, they simply go), and come back as wind arrows.

@@ -2269,7 +2269,7 @@ class TestWindArrows:
         assert len(checked) >= 100
         pg.close()
 
-    def test_gust_arrows_are_white_with_a_dark_outline_and_wind_arrows_stay_blue(self, page):
+    def test_every_arrow_is_outlined_in_black(self, page):
         pg = self._open(page[0].context, "&windGusts=1&windPause=freeze", size=(1400, 900))
         pg.wait_for_function("window.__wind().gustCount > 20", timeout=30000)
         self._pause(pg)
@@ -2277,19 +2277,39 @@ class TestWindArrows:
         res = pg.evaluate(r"""() => {
           const c = document.getElementById('windCanvas'), dpr = window.devicePixelRatio || 1, ctx = c.getContext('2d')
           const d = window.__wind({ paths: true })
-          // the 3x3 pixels around a point of the line (a thin line on a sub-pixel position spreads over two)
-          const px = (x, y) => { const d = ctx.getImageData(Math.round(x * dpr) - 1, Math.round(y * dpr) - 1, 3, 3).data, out = []
-            for (let i = 0; i < 9; i++) out.push(Array.from(d.slice(i * 4, i * 4 + 4))); return out }
+          // the 7x7 pixels around a point on the line: its coloured core and its outline (the canvas holds
+          // only the arrows, so nothing of the map gets in)
+          const patch = (x, y) => { const p = ctx.getImageData(Math.round(x * dpr) - 3, Math.round(y * dpr) - 3, 7, 7).data, out = []
+            for (let i = 0; i < 49; i++) out.push(Array.from(p.slice(i * 4, i * 4 + 4))); return out }
           const mids = (set) => set.filter(a => a.path && a.alpha > 0.95 && a.path.length > 4).map(a => {
-            // (the curve runs through the MIDPOINTS of its path points, not the points themselves)
-            const i = Math.floor(a.path.length / 2), q = a.path[i], r = a.path[i + 1]
-            return px((q[0] + r[0]) / 2, (q[1] + r[1]) / 2) })
+            const i = Math.floor(a.path.length / 2), q = a.path[i], r = a.path[i + 1]   // (the curve runs through the midpoints)
+            return patch((q[0] + r[0]) / 2, (q[1] + r[1]) / 2) })
           return { gust: mids(d.gusts), wind: mids(d.arrows) } }""")
-        light = lambda patch: any(p[3] > 200 and min(p[:3]) > 230 for p in patch)          # the white core is there
-        bluish = lambda patch: any(p[3] > 200 and p[2] > p[0] + 30 for p in patch)
-        assert len(res["gust"]) >= 20 and len(res["wind"]) >= 20
-        assert sum(map(light, res["gust"])) >= 0.7 * len(res["gust"])          # (an arrow crossing another can hide a few)
-        assert sum(map(bluish, res["wind"])) >= 0.7 * len(res["wind"])
+        black = lambda px: px[3] > 200 and max(px[:3]) < 30
+        blue = lambda px: px[3] > 200 and px[2] > px[0] + 30
+        light = lambda px: px[3] > 200 and min(px[:3]) > 200
+        for kind in ("gust", "wind"):
+            pts = res[kind]
+            assert len(pts) >= 15, (kind, len(pts))
+            ok = sum(1 for pt in pts if any(map(black, pt)) and any(map(blue, pt)) and not any(map(light, pt)))
+            assert ok >= 0.7 * len(pts), (kind, ok, len(pts))                     # a blue line outlined in black
+        pg.close()
+
+    def test_a_gust_arrow_is_at_least_as_dark_as_the_wind_where_it_is(self, page):
+        pg = self._open(page[0].context, "&windGusts=1&windPause=freeze")
+        pg.wait_for_function("window.__wind().gustCount > 20", timeout=30000)
+        self._pause(pg)
+        top = float(pg.inner_text("#legendMax"))
+        rows = pg.evaluate("() => window.__wind().gusts.filter(a => a.rgb).map(a => ({ rgb: a.rgb, w: window.__windAt(a.lon, a.lat) }))")
+        lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        checked = darker = 0
+        for r in rows:
+            if not r["w"]:
+                continue
+            wind_colour = self._blues(min(math.hypot(*r["w"]) / top, 1.0))       # a wind arrow's colour there
+            assert lum(r["rgb"]) <= lum(wind_colour) + 1.5, (r["rgb"], wind_colour)
+            checked += 1; darker += lum(r["rgb"]) < lum(wind_colour) - 5
+        assert checked >= 20 and darker >= 0.8 * checked, (checked, darker)      # (and clearly darker, mostly)
         pg.close()
 
     def test_the_gusts_setting_switches_them_on_and_off_smoothly(self, page):
@@ -2373,6 +2393,23 @@ class TestWindArrows:
         for a in arrows:
             want = self._blues(math.hypot(a["u"], a["v"]) / top)
             assert all(abs(x - y) <= 1 for x, y in zip(a["rgb"], want)), (a["rgb"], want)
+        pg.close()
+
+    def test_gust_arrows_use_the_winds_colour_scale_topping_out_at_its_maximum(self, page):
+        pg = self._open(page[0].context, "&windGusts=1&windPause=freeze")
+        pg.wait_for_function("window.__wind().gustCount > 20", timeout=30000)
+        self._pause(pg)
+        top = float(pg.inner_text("#legendMax"))                                   # (the WIND's maximum)
+        gusts = [a for a in pg.evaluate("window.__wind()")["gusts"] if a["rgb"]]
+        assert len(gusts) > 20
+        over = under = 0
+        for a in gusts:
+            speed = math.hypot(a["u"], a["v"])
+            want = self._blues(min(speed / top, 1.0))                              # faster than the top: the top colour
+            assert all(abs(x - y) <= 1 for x, y in zip(a["rgb"], want)), (speed, a["rgb"], want)
+            over += speed > top; under += speed < top
+        assert over >= 1 and under >= 1, (over, under)                             # (both cases were on the map)
+        assert float(pg.inner_text("#legendMax")) == top                           # the scale stays the wind's
         pg.close()
 
     def test_near_calm_arrows_are_all_but_invisible(self, page):

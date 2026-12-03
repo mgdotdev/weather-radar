@@ -148,7 +148,7 @@ resizing the title inside a graph records `graph.titleX`, `graph.titleY` and
 
 **Wind Vectors** shows the wind's speed and direction at once: arrows that travel
 across the map with the wind, coloured by speed on the snowfall total's blues (the legend,
-in mph) and pointing the way it blows. An arrow is only as strong as its wind: in still air
+in mph), outlined in black, and pointing the way it blows. An arrow is only as strong as its wind: in still air
 it is all but invisible, and it reaches full strength a quarter of the way up the scale. The arrows move at the wind's real ground speed in the *timeline's* time:
 the animation runs `dt` forecast seconds per tick, so with the default 1 hour per second a
 10 mph wind carries an arrow about 16 km every second, a 20 mph wind twice as fast, and
@@ -170,8 +170,10 @@ layer's own under its name, if it has any. For Wind Vectors that is "Arrow lengt
 "Arrow head": multipliers from 0.25× to 3×, saved in the URL as `windLength` and
 `windHead`. The length starts at 1× and the head at 0.5×.
 
-"Show gusts" (`windGusts=1`; off by default) lets some arrows be gust arrows: white with
-a dark outline, travelling the way the wind blows at the gust speed (NBM's 10 m `GUST`;
+"Show gusts" (`windGusts=1`; off by default) lets some arrows be gust arrows: coloured by
+their speed on the wind's own scale, so darker than the wind around them (the legend stays the
+wind's, so a gust faster than its top takes the top colour), travelling the way the wind blows
+at the gust speed (NBM's 10 m `GUST`;
 NBM gives gusts no direction of their own, so they take the wind's). Which arrows, and how
 many, comes from the data: each new arrow becomes a gust arrow with the chance, where it
 starts, that the air there is in a real gust — that the gust reaches the sustained wind
