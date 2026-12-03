@@ -37,8 +37,8 @@ class TestSharedLook:
 
     def test_pin_box_dimensions_live_in_the_shared_constant(self):
         const = HTML[HTML.index("const PIN_INFO_CSS"):][:900]
-        for piece in ("width:190px", "font-size:12px", "padding:3px 22px 5px 7px",
-                      "rgba(30,30,30,0.85)", "border-radius:4px"):
+        for piece in ("width:190px", "font-size:12px", "padding:4px 22px 6px 8px",
+                      "rgba(22,27,34,0.86)", "border-radius:8px"):
             assert piece in const
 
     def test_cursor_box_scales_with_pin_size_from_its_corner(self):

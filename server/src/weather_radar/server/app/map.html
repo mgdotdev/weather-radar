@@ -4,12 +4,44 @@
     <script src="https://unpkg.com/maplibre-gl@^4.7.1/dist/maplibre-gl.js"></script>
     <link href="https://unpkg.com/maplibre-gl@^4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
     <style>
+      :root {
+        --wr-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        --wr-accent: #1565c0;
+        --wr-edge: #c9ced6;
+      }
+      /* The frosted panel look, shared by the legend and the floating scrubber (they must match). */
+      .wr-glass {
+        background: rgba(255, 255, 255, 0.85); border-radius: 10px;
+        box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.12), 0 6px 20px rgba(0, 0, 0, 0.16);
+        -webkit-backdrop-filter: blur(6px) saturate(1.15); backdrop-filter: blur(6px) saturate(1.15);
+        font-family: var(--wr-font); color: #222;
+      }
+      #legend input[type="checkbox"], #legend input[type="range"] { accent-color: var(--wr-accent); }
       /* Shared styles for the legend's control buttons/values so the −/+
          columns line up across rows. */
       .ctlbtn {
         cursor: pointer; width: 22px; height: 22px; padding: 0;
-        border: 1px solid #bbb; border-radius: 4px; background: #f5f5f5;
-        font-size: 14px; line-height: 1;
+        border: 1px solid var(--wr-edge); border-radius: 6px; background: #fff; color: #333;
+        font-family: inherit; font-size: 14px; line-height: 1;
+        transition: background-color 0.12s, border-color 0.12s, box-shadow 0.12s, transform 0.06s;
+      }
+      .ctlbtn:hover { background: #eef3fb; border-color: #9db8dc; }
+      .ctlbtn:active { background: #dde8f7; transform: scale(0.94); }
+      .ctlbtn:focus-visible, .ctltab:focus-visible, #modelSelect:focus-visible {
+        outline: none; box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--wr-accent);
+      }
+      #modelSelect {
+        -webkit-appearance: none; appearance: none; font-family: inherit;
+        padding: 4px 26px 4px 9px; border: 1px solid var(--wr-edge); border-radius: 6px; color: #1d2733;
+        background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23566' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 9px center;
+        transition: border-color 0.12s;
+      }
+      #modelSelect:hover { border-color: #9db8dc; }
+      /* The scale bar, in the same frosted style (a plain box otherwise). */
+      .maplibregl-ctrl-scale {
+        background: rgba(255, 255, 255, 0.8); color: #333; font-family: var(--wr-font); font-size: 10.5px;
+        padding: 1px 7px; border: 1.5px solid rgba(0, 0, 0, 0.55); border-top: none; border-radius: 0 0 5px 5px;
+        -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
       }
       .ctlval {
         text-align: center; font-size: 11px;
@@ -17,11 +49,12 @@
       }
       /* Legend tab strip (Controls | Settings). */
       .ctltab {
-        flex: 1 1 auto; cursor: pointer; padding: 3px 6px; font-size: 11px;
-        font-weight: 600; color: #555; background: transparent; border: none;
-        border-bottom: 2px solid transparent;
+        flex: 1 1 auto; cursor: pointer; padding: 4px 6px; font-size: 11px; font-family: inherit;
+        font-weight: 600; color: #667; background: transparent; border: none; border-radius: 4px 4px 0 0;
+        border-bottom: 2px solid transparent; transition: color 0.12s, background-color 0.12s, border-color 0.12s;
       }
-      .ctltab.active { color: #1565c0; border-bottom-color: #1565c0; }
+      .ctltab:hover { color: #1d2733; background: rgba(21, 101, 192, 0.07); }
+      .ctltab.active { color: var(--wr-accent); border-bottom-color: var(--wr-accent); }
       /* Settings sections: the ones for every layer, then the current layer's own. */
       .setHead { font-size: 11px; font-weight: 700; color: #333; margin: 0 0 6px; }
       .setSection + .setSection { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(0,0,0,0.12); }
@@ -71,17 +104,16 @@
 
     <!-- Color legend (draggable), shown once the field renders. Fixed width
          so it never grows/shrinks as the (variable-length) timestamp updates. -->
-    <div id="legend" style="
+    <div id="legend" class="wr-glass" style="
         position: fixed; top: 50px; left: 20px; z-index: 100;
-        display: none; background: rgba(255,255,255,0.85); box-sizing: border-box;
+        display: none; box-sizing: border-box;
         width: 360px;
-        padding: 8px 10px; border-radius: 6px; font-family: sans-serif;
-        font-size: 12px; color: #222; box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+        padding: 10px 12px;
+        font-size: 12px;
         cursor: move; user-select: none;">
       <div style="display:flex; align-items:center; gap:6px; margin-bottom:6px;">
         <select id="modelSelect" title="Weather model"
-          style="flex:1 1 auto; min-width:0; font-size:12px; font-weight:600;
-          padding:2px 4px; border:1px solid #bbb; border-radius:4px; background:#fff; cursor:pointer;"></select>
+          style="flex:1 1 auto; min-width:0; font-size:12px; font-weight:600; cursor:pointer;"></select>
         <span id="legendUnits" style="font-size:11px; color:#555; white-space:nowrap;"></span>
       </div>
       <div id="legendBar" style="height: 12px; width: 100%; border-radius: 2px;
@@ -108,9 +140,8 @@
                time (constrained between the bars). All three are draggable. -->
           <div id="scrubberBlock">
           <div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
-            <button id="playPause" title="Pause / Play" style="cursor:pointer; flex:0 0 auto; height:24px; width:28px;
-              display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box;
-              border:1px solid #bbb; border-radius:4px; background:#f5f5f5; font-size:12px; line-height:1; padding:0;">⏸</button>
+            <button id="playPause" class="ctlbtn" title="Pause / Play" style="flex:0 0 auto; height:26px; width:30px;
+              display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box; font-size:12px;">⏸</button>
             <svg id="timeScrubber" width="100%" height="28" style="flex:1 1 auto; min-width:0; touch-action:none; overflow:visible;">
               <!-- Full track -->
               <line id="scTrack" x1="0" y1="14" x2="100%" y2="14" stroke="#ccc" stroke-width="4" stroke-linecap="round"/>
@@ -238,11 +269,10 @@
          here (and back) by the "Floating scrub bar" setting (?floatScrubber=1). It sits
          at the bottom-center of the map, outside the legend, so it is never scaled by
          the legend size. -->
-    <div id="scrubberFloatBar" style="position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%);
+    <div id="scrubberFloatBar" class="wr-glass" style="position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%);
         z-index: 100; display: none; width: min(760px, calc(100vw - 32px)); box-sizing: border-box;
-        padding: 8px 12px 6px; background: rgba(255,255,255,0.85); border-radius: 6px;
-        box-shadow: 0 1px 4px rgba(0,0,0,0.3); font-family: sans-serif; font-size: 12px;
-        color: #222; user-select: none;"></div>
+        padding: 8px 12px 6px; font-size: 12px;
+        user-select: none;"></div>
 
     <!-- Page modal: shows a pin's graph / forecast page over the map (see openPageModal). -->
     <div id="pageModal" role="dialog" aria-modal="true" aria-label="Details" aria-hidden="true">
@@ -1265,11 +1295,12 @@
     // z-index and each element's own transform are added where it's built.)
     const PIN_INFO_CSS = "box-sizing:border-box; width:190px;" +
       "display:flex; flex-direction:column; gap:2px;" +
-      "background:rgba(30,30,30,0.85); color:#fff; font-family:sans-serif; font-size:12px;" +
+      "background:rgba(22,27,34,0.86); color:#fff; font-family:system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; font-size:12px;" +
+      "-webkit-backdrop-filter:blur(4px); backdrop-filter:blur(4px);" +
       // Right/top padding clears the pin box's corner buttons (x top-right,
       // graph bottom-right) so the text never sits under them.
-      "padding:3px 22px 5px 7px; border-radius:4px; white-space:nowrap;" +
-      "box-shadow:0 1px 4px rgba(0,0,0,0.4);"
+      "padding:4px 22px 6px 8px; border-radius:8px; white-space:nowrap; line-height:1.35;" +
+      "box-shadow:0 0 0 1px rgba(255,255,255,0.08), 0 1px 2px rgba(0,0,0,0.3), 0 4px 14px rgba(0,0,0,0.3);"
 
     // Whether the box that follows the cursor (value + coordinates) is shown.
     // Persisted in the URL (`cursorBox=0` to hide; shown by default).
@@ -1773,11 +1804,11 @@
         const closeBtn = document.createElement("span")
         closeBtn.textContent = "×"
         closeBtn.title = "Delete pin"
-        closeBtn.style.cssText = "position:absolute; right:5px; top:2px;" +
-          "cursor:pointer; color:rgba(255,255,255,0.7);" +
-          "font-weight:bold; line-height:1; padding:0 1px; user-select:none;"
-        closeBtn.addEventListener("mouseenter", () => { closeBtn.style.color = "#fff" })
-        closeBtn.addEventListener("mouseleave", () => { closeBtn.style.color = "rgba(255,255,255,0.7)" })
+        closeBtn.style.cssText = "position:absolute; right:4px; top:4px; width:16px; height:16px;" +
+          "cursor:pointer; color:rgba(255,255,255,0.7); text-align:center; border-radius:50%;" +
+          "font-weight:bold; font-size:14px; line-height:15px; user-select:none; transition:background-color 0.12s, color 0.12s;"
+        closeBtn.addEventListener("mouseenter", () => { closeBtn.style.color = "#fff"; closeBtn.style.backgroundColor = "rgba(255,255,255,0.18)" })
+        closeBtn.addEventListener("mouseleave", () => { closeBtn.style.color = "rgba(255,255,255,0.7)"; closeBtn.style.backgroundColor = "" })
         // Value/coords readout (refreshed each frame). Seeded with the known
         // label + coords + a placeholder value; the box's fixed width means a
         // longer value won't resize it (the line just wraps/overflows within).
@@ -1793,18 +1824,18 @@
         graphBtn.title = "Open forecast graph for this point"
         graphBtn.style.cssText = "position:absolute; right:5px; bottom:6px;" +
           "cursor:pointer; line-height:1; font-size:12px;" +
-          "opacity:0.75; user-select:none;"
-        graphBtn.addEventListener("mouseenter", () => { graphBtn.style.opacity = "1" })
-        graphBtn.addEventListener("mouseleave", () => { graphBtn.style.opacity = "0.75" })
+          "opacity:0.75; user-select:none; transition:opacity 0.12s, transform 0.12s;"
+        graphBtn.addEventListener("mouseenter", () => { graphBtn.style.opacity = "1"; graphBtn.style.transform = "scale(1.18)" })
+        graphBtn.addEventListener("mouseleave", () => { graphBtn.style.opacity = "0.75"; graphBtn.style.transform = "" })
         // 7-day forecast button: pinned bottom-right, just LEFT of the graph.
         const fcBtn = document.createElement("span")
         fcBtn.textContent = "\u{1F324}\u{FE0F}"
         fcBtn.title = "Open 7-day forecast for this point"
         fcBtn.style.cssText = "position:absolute; right:26px; bottom:6px;" +
           "cursor:pointer; line-height:1; font-size:12px;" +
-          "opacity:0.75; user-select:none;"
-        fcBtn.addEventListener("mouseenter", () => { fcBtn.style.opacity = "1" })
-        fcBtn.addEventListener("mouseleave", () => { fcBtn.style.opacity = "0.75" })
+          "opacity:0.75; user-select:none; transition:opacity 0.12s, transform 0.12s;"
+        fcBtn.addEventListener("mouseenter", () => { fcBtn.style.opacity = "1"; fcBtn.style.transform = "scale(1.18)" })
+        fcBtn.addEventListener("mouseleave", () => { fcBtn.style.opacity = "0.75"; fcBtn.style.transform = "" })
         info.appendChild(nameEl)
         info.appendChild(infoText)
         info.appendChild(closeBtn)
