@@ -3,3 +3,8 @@ fastapi
 uvicorn
 jinja2
 hupper
+# FastAPI >= 0.165 has built-in OpenTelemetry and calls opentelemetry._logs.get_logger() with positional
+# arguments, which opentelemetry-api 1.46.0 no longer accepts: every request then fails with a 500
+# ("get_logger() takes 1 positional argument but 3 positional arguments ..."). Hold it below 1.46 until
+# FastAPI catches up.
+opentelemetry-api<1.46

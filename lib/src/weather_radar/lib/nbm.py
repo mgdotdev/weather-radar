@@ -43,6 +43,8 @@ import logging
 import threading
 from datetime import datetime, timezone, timedelta
 
+from . import decoded
+
 logger = logging.getLogger(__name__)
 
 # Public, keyless NBM GRIB2 on AWS Open Data. {day}=YYYYMMDD, {cc}=cycle.
@@ -699,6 +701,45 @@ def _parse_record(path, want_index=True):
             ec.codes_release(gid)
 
 
+# --- Decoded frames: one decode per record, shared by every worker ---------------
+#
+# Each record is decoded once and its values kept as float32 in a file beside the GRIB, which every worker
+# memory-maps (lib/decoded.py says why). A file is good while it is newer than the record, which is fetched
+# again hourly.
+DECODED_SUFFIX = decoded.SUFFIX
+_DECODED_NAME = re.compile(r"^nbm\.(\d{8})\.(\d{2})\.(f\d{3}\.[^.]+\.[^.]+\.grib2)" + re.escape(DECODED_SUFFIX) + "$")
+
+
+def _open_decoded(path):
+    """(epoch, read-only float32 memmap) from the decoded file beside GRIB record `path`, or None if
+    there isn't a usable one: missing, truncated, or older than the record (which was fetched again)."""
+    return decoded.open_frame(path + DECODED_SUFFIX, newer_than=path)
+
+
+def _keep_decoded(path, epoch, vals):
+    """The record's values as a memory-mapped float32 array backed by a file the writer makes; the plain
+    float32 array if that can't be done. Small grids are returned untouched."""
+    return decoded.keep(path + DECODED_SUFFIX, epoch, vals, newer_than=path)
+
+
+def save_decoded(path, blob):
+    """Write one decoded file (what the writer process does for write_decoded_grid): atomically, and
+    drop the same record's decoded files from older cycles, so only the latest cycle's are kept.
+    Returns "ok"."""
+    decoded.save(path, blob)
+    m = _DECODED_NAME.match(os.path.basename(path))
+    if m:
+        here = (m.group(1), m.group(2))
+        for name in os.listdir(os.path.dirname(path)):
+            o = _DECODED_NAME.match(name)
+            if o and o.group(3) == m.group(3) and (o.group(1), o.group(2)) < here:
+                try:
+                    os.unlink(os.path.join(os.path.dirname(path), name))
+                except OSError:
+                    pass
+    return "ok"
+
+
 def _load_grid(attribute):
     """Fetch (idx+range) and parse every published forecast-hour record for
     `attribute` from the latest cycle; build the grid index once and the
@@ -802,8 +843,15 @@ def _load_grid(attribute):
             continue
         try:
             # The grid index is identical for every record: build it from the
-            # first one that parses, skip it for the rest.
-            t, epoch, vals = _parse_record(path, want_index=(tree is None))
+            # first one that parses, skip it for the rest. A record some worker already decoded (and has
+            # not been fetched again since) is read from its decoded file, not decoded again.
+            hit = None if tree is None else _open_decoded(path)
+            if hit is not None:
+                t, (epoch, vals) = None, hit
+            else:
+                t, epoch, vals = _parse_record(path, want_index=(tree is None))
+                if epoch is not None:
+                    vals = _keep_decoded(path, epoch, vals)
         except Exception:
             logger.warning("NBM parse failed for %s", path, exc_info=True)
             continue

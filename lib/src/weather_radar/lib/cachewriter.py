@@ -296,11 +296,12 @@ class _Writer:
         """The hash of the source this writer process was started from (JSON string)."""
         return json.dumps(self._fingerprint)
 
-    def watch(self, url):
-        """Add `url` to the hot-cache watch list. Returns JSON {"ok": bool, ...}."""
+    def watch(self, url, all_models=None):
+        """Add `url` to the hot-cache watch list (`all_models`: also keep every model hot for its area).
+        Returns JSON {"ok": bool, ...}."""
         if self._watchlist is None:
             return json.dumps({"ok": False, "error": "watch list unavailable"})
-        return self._watchlist.watch(url)
+        return self._watchlist.watch(url, all_models)
 
     def unwatch(self, url):
         if self._watchlist is None:
@@ -311,6 +312,11 @@ class _Writer:
         if self._watchlist is None:
             return json.dumps({"urls": []})
         return self._watchlist.list_watched()
+
+    def write_decoded_grid(self, path, blob):
+        """Store one decoded forecast frame (see lib/decoded.py). Writer-owned like every other cache file;
+        refuses anything but a decoded frame inside the NBM or NAQFC directory. Returns JSON {"status": ...}."""
+        return json.dumps({"status": store_decoded(path, blob)})
 
     def write_series_cache(self, path, blob, token, managed):
         """Store one finished point-series cache file (see lib/seriescache.py).
@@ -329,6 +335,23 @@ class _Writer:
         return json.dumps({"status": status})
 
 
+def store_decoded(path, data):
+    """Write one decoded forecast frame (lib/decoded.py) and drop the superseded ones, under the rules of the
+    directory it is in: NBM's (lib/nbm.py) or NAQFC's (lib/aqi.py). Only a decoded file in one of those
+    directories is written. Returns "ok" or "error". This is what the writer does for write_decoded_grid, and what
+    a caller with no writer to talk to does itself."""
+    from . import aqi, decoded, nbm
+    real = os.path.realpath(path)
+    for root, module in ((nbm.NBM_DIR, nbm), (aqi.NAQFC_DIR, aqi)):
+        if real.startswith(os.path.realpath(root) + os.sep) and real.endswith(decoded.SUFFIX):
+            try:
+                return module.save_decoded(real, data)
+            except Exception:
+                logger.warning("storing the decoded frame %s failed", path, exc_info=True)
+                return "error"
+    return "error"
+
+
 # --- Manager wiring ----------------------------------------------------------
 
 class _CacheManager(BaseManager):
@@ -344,6 +367,7 @@ def run_writer(ready_event=None):
     _CacheManager.register("ensure_binary_many", callable=writer.ensure_binary_many)
     _CacheManager.register("write_bundle_layer", callable=writer.write_bundle_layer)
     _CacheManager.register("write_series_cache", callable=writer.write_series_cache)
+    _CacheManager.register("write_decoded_grid", callable=writer.write_decoded_grid)
     _CacheManager.register("fingerprint", callable=writer.fingerprint)
     _CacheManager.register("watch", callable=writer.watch)
     _CacheManager.register("unwatch", callable=writer.unwatch)
@@ -377,6 +401,7 @@ _CacheClient.register("ensure_binary")
 _CacheClient.register("ensure_binary_many")
 _CacheClient.register("write_bundle_layer")
 _CacheClient.register("write_series_cache")
+_CacheClient.register("write_decoded_grid")
 _CacheClient.register("fingerprint")
 _CacheClient.register("watch")
 _CacheClient.register("unwatch")
@@ -492,6 +517,17 @@ def write_bundle_layer(dirpath, data, token, epochs):
         return "error"
 
 
+def write_decoded_grid(path, blob):
+    """Have the WRITER process store one decoded NBM frame (lib/nbm.py). Returns the status string
+    (\"ok\" or \"error\"). Raises WriterUnavailable if the writer can't be reached (the caller may then
+    write it inline)."""
+    resp = _invoke("write_decoded_grid", path, blob)
+    try:
+        return json.loads(_value(resp)).get("status", "error")
+    except Exception:
+        return "error"
+
+
 def write_series_cache(path, blob, token, managed=False):
     """Have the WRITER process store a point-series cache file (lib/seriescache).
     Returns the status string ("ok", "dup", "stale", "error"). Raises
@@ -504,10 +540,11 @@ def write_series_cache(path, blob, token, managed=False):
         return "error"
 
 
-def watch(url):
-    """Add `url` to the hot-cache watch list (held by the writer). Returns the
+def watch(url, all_models=None):
+    """Add `url` to the hot-cache watch list (held by the writer); `all_models` also keeps every model of
+    the legend's dropdown hot for its area (None: leave that as it was). Returns the
     parsed {"ok": ...} dict. Raises WriterUnavailable if the writer can't be reached."""
-    return json.loads(_value(_invoke("watch", url)))
+    return json.loads(_value(_invoke("watch", url, all_models)))
 
 
 def unwatch(url):
@@ -516,7 +553,7 @@ def unwatch(url):
 
 
 def list_watched():
-    """The watch list as {"urls": [...]}. Raises WriterUnavailable."""
+    """The watch list as {"urls": [...], "all_models": [...]}. Raises WriterUnavailable."""
     return json.loads(_value(_invoke("list_watched")))
 
 

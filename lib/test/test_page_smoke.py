@@ -405,6 +405,83 @@ class TestFloatingScrubber:
         assert errors == []
 
 
+class TestLegendIsOnTop:
+    """The legend is above everything drawn on the map (pins, their boxes, the cursor box), so nothing covers
+    it; the menus, drawing tools and windows that are opened on purpose stay above the legend."""
+
+    Z = """(id) => { const e = document.getElementById(id); return e ? parseInt(getComputedStyle(e).zIndex, 10) : null }"""
+
+    def _z(self, pg, element_id):
+        return pg.evaluate(self.Z, element_id)
+
+    def _pin_box_centre(self, pg):
+        """The centre of the first pin's info box (the box that holds its coordinates)."""
+        return pg.evaluate("""() => {
+          const span = [...document.querySelectorAll('#pins span')].find(e => /-?\\d+\\.\\d{4}, -?\\d+\\.\\d{4}/.test(e.innerText))
+          const b = span.parentElement.getBoundingClientRect()
+          return { x: (b.left + b.right) / 2, y: (b.top + b.bottom) / 2, w: b.width, h: b.height }
+        }""")
+
+    def test_a_pin_box_over_the_legend_is_hidden_behind_it(self, page):
+        pg, errors, _ = page
+        pg.wait_for_selector("#legend", state="visible", timeout=30000)
+        pg.wait_for_function("document.querySelectorAll('#pins span').length > 0", timeout=30000)
+        c = self._pin_box_centre(pg)
+        # put the legend over the middle of a pin box, as if it had been dragged there
+        pg.evaluate("([x, y]) => { const l = document.getElementById('legend'); l.style.left = (x - 60) + 'px'; l.style.top = (y - 30) + 'px' }",
+                    [c["x"], c["y"]])
+        pg.wait_for_timeout(200)
+        inside = pg.evaluate("""([x, y]) => { const e = document.elementFromPoint(x, y); return !!(e && e.closest('#legend')) }""",
+                             [c["x"], c["y"]])
+        assert inside, "a pin box is drawn over the legend"
+        assert errors == []
+
+    def test_a_pin_marker_over_the_legend_is_hidden_behind_it(self, page):
+        pg, errors, _ = page
+        pg.wait_for_selector("#legend", state="visible", timeout=30000)
+        pg.wait_for_function("document.querySelectorAll('#pins > div').length > 0", timeout=30000)
+        p = pg.evaluate("""() => { const b = document.querySelector('#pins > div').getBoundingClientRect()
+                                 return { x: (b.left + b.right) / 2, y: (b.top + b.bottom) / 2 } }""")
+        pg.evaluate("([x, y]) => { const l = document.getElementById('legend'); l.style.left = (x - 60) + 'px'; l.style.top = (y - 30) + 'px' }",
+                    [p["x"], p["y"]])
+        pg.wait_for_timeout(200)
+        assert pg.evaluate("""([x, y]) => { const e = document.elementFromPoint(x, y); return !!(e && e.closest('#legend')) }""",
+                           [p["x"], p["y"]])
+        assert errors == []
+
+    def test_it_is_above_the_pins_their_connector_lines_and_the_cursor_box(self, page):
+        pg, _, _ = page
+        legend = self._z(pg, "legend")
+        assert legend is not None
+        assert legend > self._z(pg, "cursorReadout")
+        assert legend > self._z(pg, "pinLines")
+        assert pg.evaluate("""(z) => { const m = document.querySelector('#pins > div'); return parseInt(getComputedStyle(m).zIndex, 10) < z }""", legend)
+        assert pg.evaluate("""(z) => { const span = [...document.querySelectorAll('#pins span')].find(e => /\\d+\\.\\d{4}/.test(e.innerText))
+                              return parseInt(getComputedStyle(span.parentElement).zIndex, 10) < z }""", legend)
+
+    def test_the_floating_scrub_bar_is_level_with_it(self, page):
+        """It is the legend's own controls moved out, so the pins must not cover it either."""
+        pg, _, _ = page
+        assert self._z(pg, "scrubberFloatBar") == self._z(pg, "legend")
+        assert self._z(pg, "scrubberFloatBar") > self._z(pg, "cursorReadout")
+
+    @pytest.mark.parametrize("element_id", ["contextMenu", "drawRect", "drawHint", "addrSearchPanel", "pageModal", "spinner"])
+    def test_what_is_opened_on_purpose_stays_above_it(self, page, element_id):
+        pg, _, _ = page
+        assert self._z(pg, element_id) > self._z(pg, "legend"), element_id
+
+    def test_the_context_menu_opened_over_the_legend_is_not_covered_by_it(self, page):
+        pg, errors, _ = page
+        pg.wait_for_selector("#legend", state="visible", timeout=30000)
+        b = pg.evaluate("""() => { const r = document.getElementById('legend').getBoundingClientRect()
+                                 return { x: r.left + 30, y: r.top + 30 } }""")
+        pg.evaluate("""([x, y]) => { const m = document.getElementById('contextMenu'); m.style.display = 'block'
+                                    m.style.left = x + 'px'; m.style.top = y + 'px' }""", [b["x"], b["y"]])
+        assert pg.evaluate("""([x, y]) => { const e = document.elementFromPoint(x + 8, y + 8); return !!(e && e.closest('#contextMenu')) }""",
+                           [b["x"], b["y"]])
+        assert errors == []
+
+
 class TestMapControls:
     """Scale bar top-right; the basemap credit button hidden unless asked for."""
 

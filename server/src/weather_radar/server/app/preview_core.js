@@ -121,11 +121,24 @@
       const base = ($("base").value.trim() || window.location.origin).replace(/\/+$/, "")
       return base + cfg.toRelative(P, tok)
     }
-    function heightFromAspect(w, ar) {
-      if (!ar) return Math.round(w * 0.5)                   // Home Assistant's default: half the width
-      if (ar.endsWith("%")) return Math.round(w * parseFloat(ar) / 100)
-      const [a, b] = ar.split(":").map(Number)
-      return Math.round(w * (b || 1) / a)
+    // The aspect ratio as Home Assistant reads it: a height percentage ("56.25%") or a ratio written with a
+    // colon or an "x" ("16:9", "16x9"), whose second number may be left out and is then 1 ("1.78" is 1.78:1).
+    // Returns { k: height / width, text: the form to put in the card's YAML }, { k: 0.5, text: "" } for an empty
+    // box (its default), or null for anything else.
+    function parseAspect(raw) {
+      const t = String(raw == null ? "" : raw).replace(/\s+/g, "").replace(/X/g, "x")
+      if (!t) return { k: 0.5, text: "" }
+      const num = "(\\d+(?:\\.\\d+)?|\\.\\d+)"
+      let m = t.match(new RegExp("^" + num + "%$"))
+      if (m) { const p = parseFloat(m[1]); return p > 0 ? { k: p / 100, text: t } : null }
+      m = t.match(new RegExp("^" + num + "(?:[:x]" + num + ")?$"))
+      if (!m) return null
+      const a = parseFloat(m[1]), b = m[2] === undefined ? 1 : parseFloat(m[2])
+      return a > 0 && b > 0 ? { k: b / a, text: t } : null
+    }
+    function heightFromAspect(w, raw) {
+      const ar = parseAspect(raw) || { k: 0.5 }             // (unreadable: the default, as the box shows in red)
+      return Math.min(4000, Math.max(50, Math.round(w * ar.k)))
     }
     function frameSize() {
       const mode = $("mode").value
@@ -138,7 +151,12 @@
       $("urlOut").textContent = url
       const mode = $("mode").value
       let y = "type: iframe\nurl: " + JSON.stringify(url)
-      if (mode === "card") y += $("ar").value ? `\naspect_ratio: ${$("ar").value}` : ""
+      const ar = parseAspect($("ar").value)
+      $("ar").classList.toggle("bad", !ar)
+      if (mode === "card") {
+        if (!ar) y += `\n# aspect_ratio ignored: "${$("ar").value.trim()}" is neither a percentage (56.25%) nor a ratio (16:9, 16x9)`
+        else if (ar.text) y += `\naspect_ratio: ${ar.text}`
+      }
       else if (mode === "sections") y += "\n# sections view: the card's size comes from the grid (aspect_ratio is ignored)"
       else if (mode === "panel") y += "\n# use this as the single card of a Panel (1 card) view"
       $("yamlOut").textContent = y
@@ -226,6 +244,12 @@
     for (const id of ["mode", "fw", "fh", "ar", "dev", "fit"]) {
       $(id).addEventListener("input", () => { layoutFrame(); outputs(); saveHash() })
     }
+    // "common ratios": fill the box, which can still be typed in ("default" empties it).
+    $("arPreset").addEventListener("change", () => {
+      const v = $("arPreset").value
+      if (v) { $("ar").value = v === "-" ? "" : v; $("ar").dispatchEvent(new Event("input", { bubbles: true })) }
+      $("arPreset").value = ""
+    })
     // "common widths": a phone's HA card is ~16 px narrower than the screen, so the map is cropped more.
     $("wPreset").addEventListener("change", () => {
       const w = $("wPreset").value

@@ -36,6 +36,8 @@ import logging
 import threading
 from datetime import datetime, timezone, timedelta
 
+from . import decoded
+
 logger = logging.getLogger(__name__)
 
 NOMADS_BASE = os.environ.get(
@@ -393,6 +395,41 @@ _CURRENT_CYCLE = {}       # pollutant -> (yyyymmdd, cycle) of the current grid
 _CURRENT_PATH_LOCK = threading.Lock()
 
 
+# --- Decoded frames: one decode per hour, shared by every worker -------------------
+#
+# A NAQFC frame is ~1.5M cells (12 MB as float64) and a cycle has 72 of them; NowCast also reads the cycle
+# before. Each frame is decoded once and its values kept as float32 in a file beside the GRIB that every worker
+# memory-maps (lib/decoded.py says why). Like the parse cache below, a file is good for the GRIB's SIZE (not its
+# mtime, which ensure_grid bumps forward without the content changing), and for the hour it was made for.
+_DECODED_NAME = re.compile(r"^aqm\.(\d{8})\.t(\d{2})z\.([a-z0-9]+)(\.archive)?\.(\d+)\.grib2\.(\d{3})"
+                           + re.escape(decoded.SUFFIX) + "$")
+
+
+def _decoded_path(path, index):
+    """Where hour `index` (the message's place in the GRIB) of GRIB `path` is kept decoded."""
+    return f"{path}.{index:03d}{decoded.SUFFIX}"
+
+
+def save_decoded(path, blob):
+    """Write one decoded frame (what the writer process does for write_decoded_grid): atomically, and drop the
+    same hour's decoded files of older cycles. The current cycle's GRIB and the PRIOR cycle's (from the archive,
+    for NowCast) are both in use at once, and are named differently, so the newest of each kind is kept.
+    Returns "ok"."""
+    decoded.save(path, blob)
+    m = _DECODED_NAME.match(os.path.basename(path))
+    if m:
+        here = (m.group(1), m.group(2))
+        tail = (m.group(3), m.group(4), m.group(5), m.group(6))
+        for name in os.listdir(os.path.dirname(path)):
+            o = _DECODED_NAME.match(name)
+            if o and (o.group(3), o.group(4), o.group(5), o.group(6)) == tail and (o.group(1), o.group(2)) < here:
+                try:
+                    os.unlink(os.path.join(os.path.dirname(path), name))
+                except OSError:
+                    pass
+    return "ok"
+
+
 def _load_grid(path, pollutant):
     """Parse a NAQFC GRIB2 into (KDTree, [(epoch, values)]) and memoize it by
     (path, SIZE). Keyed on the file SIZE, not its mtime: ensure_grid bumps the
@@ -418,22 +455,32 @@ def _load_grid(path, pollutant):
     frames = []
     tree = None
     with open(path, "rb") as f:
+        index = -1
         while True:
             gid = ec.codes_grib_new_from_file(f)
             if gid is None:
                 break
+            index += 1
             try:
                 if tree is None:
                     lats = np.asarray(ec.codes_get_array(gid, "latitudes"))
                     lons = np.asarray(ec.codes_get_array(gid, "longitudes"))
                     lons = np.where(lons > 180, lons - 360, lons)
                     tree = cKDTree(np.column_stack([lats, lons]))
-                vals = np.asarray(ec.codes_get_values(gid))
                 vd = ec.codes_get(gid, "validityDate")  # yyyymmdd int
                 vt = ec.codes_get(gid, "validityTime")  # HHMM int
                 dt = datetime(vd // 10000, (vd // 100) % 100, vd % 100,
                               vt // 100, vt % 100, tzinfo=timezone.utc)
-                frames.append((int(dt.timestamp()), vals))
+                epoch = int(dt.timestamp())
+                # An hour some worker already decoded (from a GRIB of this size) is read from its file, not
+                # decoded again; otherwise decode it and keep it for the others.
+                dec = _decoded_path(path, index)
+                hit = decoded.open_frame(dec, source_size=size, epoch=epoch)
+                if hit is not None:
+                    vals = hit[1]
+                else:
+                    vals = decoded.keep(dec, epoch, np.asarray(ec.codes_get_values(gid)), source_size=size)
+                frames.append((epoch, vals))
             finally:
                 ec.codes_release(gid)
 

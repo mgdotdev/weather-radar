@@ -314,11 +314,12 @@ class TestFollow:
 
 
 class TestFrameAndOutput:
-    @pytest.mark.parametrize("ar,expect", [("", (480, 240)), ("16:9", (480, 270)), ("75%", (480, 360))])
+    @pytest.mark.parametrize("ar,expect", [("", (480, 240)), ("16:9", (480, 270)), ("75%", (480, 360)),
+                                           ("16x9", (480, 270)), ("1.78", (480, 270)), ("2.39:1", (480, 201))])   # (typed)
     def test_card_height_follows_home_assistants_aspect_ratio(self, pv, ar, expect):
         open_preview, _ = pv
         pg = open_preview()
-        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.select_option("#ar", ar); pg.uncheck("#fit")
+        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.fill("#ar", ar); pg.uncheck("#fit")
         got = pg.evaluate("(() => { const f = document.getElementById('frame'); return [parseInt(f.style.width), parseInt(f.style.height)] })()")
         assert tuple(got) == expect
 
@@ -331,7 +332,7 @@ class TestFrameAndOutput:
         assert "token=" not in pg.inner_text("#urlOut")
         pg.fill("#base", "https://weather.example.com/"); pg.press("#base", "Tab")
         assert pg.inner_text("#urlOut").startswith("https://weather.example.com/graph/")
-        pg.select_option("#mode", "card"); pg.select_option("#ar", "16:9")
+        pg.select_option("#mode", "card"); pg.select_option("#arPreset", "16:9")        # (the dropdown of common ratios)
         assert "aspect_ratio: 16:9" in pg.inner_text("#yamlOut")
         pg.click("#copyYaml")
         assert pg.evaluate("navigator.clipboard.readText()").startswith("type: iframe")

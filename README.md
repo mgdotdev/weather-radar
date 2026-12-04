@@ -61,6 +61,25 @@ Then open `/admin`, sign in with your admin password, and mint an access token.
 - **Access control:** `/health` is unauthenticated (for liveness checks);
   everything under `/api/` and the map UI require the access token, supplied as
   `?token=...` or the `X-Access-Token` header.
+- **Hot cache:** `/admin/hotcache` (admin login) lists the map and graph URLs the server keeps built in
+  the background, so opening them finds everything computed. A map URL keeps one model's forecast bundle
+  and its pins' graphs warm. Tick **Every model** on a map URL (when adding it, or on its row later) to
+  build a bundle, and warm the pins' graphs, for every model in the legend's dropdown too (17 at the
+  moment), so switching models there is instant. That is one bundle per model for that area: more build time
+  (the first pass, and each new forecast cycle, builds them after refreshing the models in use) and disk, so
+  turn it on for the areas you really use. A bundle is keyed by the area (`lat`, `lon`, `width`, `height`),
+  so open the map with the same area.
+- **Memory and disk:** a decoded NBM forecast frame is ~30 MB and a forecast has 108 of them per
+  element (the wind layer reads four), so holding them in every worker's memory needs ~13 GB *per
+  worker* for wind alone; a NAQFC (air quality) frame is ~12 MB, 72 per cycle per pollutant, ~0.9 GB
+  each way (about twice that with the prior cycle NowCast reads). Instead each frame is decoded once,
+  and its values are kept as float32 in a `.f32` file beside the GRIB that every worker
+  memory-maps: a worker holds only the pages of the cells it reads (about 0.1-0.2 GB per worker, plus
+  shared, reclaimable file cache), and the next worker or restart doesn't decode again. That costs
+  disk: ~1.6 GB per NBM element for the latest cycle (~6.5 GB for the four wind elements) and ~0.4 GB
+  per NAQFC cycle and pollutant (the current cycle and the prior one are both kept). Decoded files of
+  an older cycle are deleted as the new cycle's are written. Set `WR_DECODED_STORE=0` to skip the files
+  and keep frames in memory instead (half the old size, still large).
 - **Reverse proxy:** the app speaks plain HTTP on 8000 with no TLS of its own.
   Put it behind a reverse proxy to terminate HTTPS. No WebSocket support is
   needed (streams use chunked HTTP responses).
@@ -210,5 +229,6 @@ Key environment variables (see `.env.example` for the full list):
 | `WR_ADMIN_PASSWORD_HASH` | scrypt hash gating the `/admin` token-management page. |
 | `WR_ADMIN_SECRET` | Stable key signing admin sessions (survives restarts). |
 | `WR_WORKERS` | uvicorn worker count. |
+| `WR_DECODED_STORE` | `0` keeps decoded forecast frames (NBM and NAQFC) in each worker's memory (as float32) instead of the shared memory-mapped files below. |
 | `CACHE_DIR` / `WR_AUTH_DIR` / `LOG_DIR` | State locations (default `/data`). |
 

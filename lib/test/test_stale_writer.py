@@ -164,7 +164,7 @@ class TestLauncherReplacesAStaleWriter:
         assert launcher._cache_writer_proc is not None and launcher._cache_writer_proc.is_alive()
         assert cw.writer_fingerprint() == cw.source_fingerprint()       # and the new one runs this code
         assert hotcache.watch(MAP) == {"ok": True}                      # the operation that was failing now works
-        assert hotcache.list_watched() == {"urls": [hotcache.normalize_watch_url(MAP)]}
+        assert hotcache.list_watched() == {"urls": [hotcache.normalize_watch_url(MAP)], "all_models": []}
 
     def test_a_current_writer_is_reused_not_restarted(self, port, launcher):
         current = _start(cw.run_writer)

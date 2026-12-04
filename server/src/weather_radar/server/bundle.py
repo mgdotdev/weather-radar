@@ -42,7 +42,7 @@ import logging
 import threading
 import time
 from datetime import datetime
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, urlunparse, parse_qs
 
 from weather_radar.lib import framing
 from weather_radar.lib import bundlestore
@@ -558,7 +558,48 @@ def build_for_url(url):
     return b is not None
 
 
+def _other_model_urls(url):
+    """A watched map URL for every OTHER model of the legend's dropdown (same area, same everything else),
+    in the dropdown's order, so each can be built too and switching models in the legend is cheap. Models
+    that would only share a bundle with one already listed (the same attribute and kind) are skipped.
+    A URL that isn't a map-model URL has none."""
+    from weather_radar.server.app import MODEL_CATALOG
+
+    own = _params_for_url(url)
+    if own is None:
+        return []
+    parsed = urlparse(url)
+    segs = parsed.path.split("/")                     # ["", "map", "models", "<model>", ""]
+    try:
+        at = segs.index("models") + 1
+    except ValueError:
+        return []
+    seen = {(own["model"], own["kind"])}
+    out = []
+    for key, (kind, _label, attribute) in MODEL_CATALOG.items():
+        if (attribute, kind) in seen:
+            continue
+        seen.add((attribute, kind))
+        out.append(urlunparse(parsed._replace(path="/".join(segs[:at] + [key] + segs[at + 1:]))))
+    return out
+
+
 _hotcache_down = set()          # non-empty while the last pass found the hot cache unavailable
+
+
+def _keep_hot(url):
+    """Build/refresh one map URL's bundle and warm the point series of its pins (a graph URL: its series)."""
+    try:
+        build_for_url(url)
+    except Exception:
+        logger.warning("bundle builder: failed for %s", url, exc_info=True)
+    # Same pass, same process: the grid the bundle just loaded is reused
+    # here, so keeping a map's pins / a watched graph warm adds no parse.
+    try:
+        from weather_radar.server import pointseries
+        pointseries.warm_url(url)
+    except Exception:
+        logger.warning("series pre-warm failed for %s", url, exc_info=True)
 
 
 def _build_pass():
@@ -577,18 +618,16 @@ def _build_pass():
         logger.warning("bundle builder: failed to list watched URLs", exc_info=True)
         return
     urls = watched.get("urls", []) if isinstance(watched, dict) else []
+    every = set(watched.get("all_models", [])) if isinstance(watched, dict) else set()
+    # First what each watched URL shows now, so a long first build of the other models (below) never
+    # holds up refreshing the models that are actually open.
     for url in urls:
-        try:
-            build_for_url(url)
-        except Exception:
-            logger.warning("bundle builder: failed for %s", url, exc_info=True)
-        # Same pass, same process: the grid the bundle just loaded is reused
-        # here, so keeping a map's pins / a watched graph warm adds no parse.
-        try:
-            from weather_radar.server import pointseries
-            pointseries.warm_url(url)
-        except Exception:
-            logger.warning("series pre-warm failed for %s", url, exc_info=True)
+        _keep_hot(url)
+    # Then, for the URLs kept hot for every model, every other model of the legend's dropdown.
+    for url in urls:
+        if url in every:
+            for other in _other_model_urls(url):
+                _keep_hot(other)
 
 
 def _run():

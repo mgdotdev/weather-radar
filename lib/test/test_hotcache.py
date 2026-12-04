@@ -76,15 +76,68 @@ class TestWatchList:
         assert json.loads(wl.unwatch(MAP)) == {"ok": False}                       # already gone
         assert json.loads(wl.unwatch("http://x/never-watched")) == {"ok": False}
 
-    def test_the_listing_has_only_the_urls(self, wl):
+    def test_the_listing_has_only_the_urls_and_which_are_kept_hot_for_every_model(self, wl):
         wl.watch(MAP)
-        assert set(json.loads(wl.list_watched())) == {"urls"}                     # (no NOAA paths / schedule any more)
+        assert set(json.loads(wl.list_watched())) == {"urls", "all_models"}       # (no NOAA paths / schedule any more)
 
     def test_concurrent_watchers_do_not_lose_urls(self, wl):
         urls = [f"http://x/map/models/temperature/?lat={40 + i / 10}&lon=-100" for i in range(40)]
         threads = [threading.Thread(target=wl.watch, args=(u,)) for u in urls]
         [t.start() for t in threads]; [t.join() for t in threads]
         assert len(_urls(wl)) == 40
+
+
+def _every(wl):
+    return json.loads(wl.list_watched())["all_models"]
+
+
+class TestEveryModelFlag:
+    """A watched map URL can also be kept hot for EVERY model of the legend's dropdown."""
+
+    def test_it_is_off_unless_asked_for(self, wl):
+        wl.watch(MAP); wl.watch(GRAPH)
+        assert _every(wl) == []
+
+    def test_it_is_set_and_listed_with_the_url(self, wl):
+        assert json.loads(wl.watch(MAP, True)) == {"ok": True}
+        wl.watch(GRAPH)
+        norm = hotcache.normalize_watch_url(MAP)
+        assert _every(wl) == [norm] and norm in _urls(wl) and len(_urls(wl)) == 2
+
+    def test_watching_again_without_saying_leaves_it_as_it_was(self, wl):
+        wl.watch(MAP, True)
+        wl.watch(MAP)                                   # (the map's "Add to Hot Cache" does this)
+        wl.watch(MAP + "&token=zzz", None)
+        assert _every(wl) == [hotcache.normalize_watch_url(MAP)]
+        wl.watch(GRAPH)
+        wl.watch(GRAPH)
+        assert _every(wl) == [hotcache.normalize_watch_url(MAP)]
+
+    def test_it_can_be_turned_off_and_on_again(self, wl):
+        wl.watch(MAP, True)
+        wl.watch(MAP, False)
+        assert _every(wl) == [] and len(_urls(wl)) == 1
+        wl.watch(MAP, True)
+        assert _every(wl) == [hotcache.normalize_watch_url(MAP)]
+
+    def test_urls_differing_only_by_token_share_it(self, wl):
+        wl.watch(MAP + "&token=a", True)
+        assert _every(wl) == [hotcache.normalize_watch_url(MAP)] and len(_urls(wl)) == 1
+
+    def test_removing_the_url_removes_it_and_a_new_watch_starts_off(self, wl):
+        wl.watch(MAP, True)
+        wl.unwatch(MAP)
+        assert _every(wl) == [] and _urls(wl) == []
+        wl.watch(MAP)
+        assert _every(wl) == []
+
+    def test_a_refused_url_does_not_get_it(self, wl):
+        assert json.loads(wl.watch("http://x/map/models/temperature/?width=1", True))["ok"] is False
+        assert _every(wl) == [] and _urls(wl) == []
+
+    def test_any_truthy_value_counts_as_on(self, wl):
+        wl.watch(MAP, 1)
+        assert _every(wl) == [hotcache.normalize_watch_url(MAP)]
 
 
 class TestPersistence:
@@ -104,6 +157,40 @@ class TestPersistence:
     def test_unwatching_is_persisted_too(self, wl):
         wl.watch(MAP); wl.watch(GRAPH); wl.unwatch(MAP)
         assert json.load(open(hotcache.WATCHLIST_PATH)) == [hotcache.normalize_watch_url(GRAPH)]
+
+    def test_the_flag_survives_a_restart(self, wl):
+        wl.watch(MAP, True); wl.watch(GRAPH)
+        fresh = hotcache.WatchList()
+        fresh.load_persisted()
+        assert _urls(fresh) == _urls(wl) and _every(fresh) == [hotcache.normalize_watch_url(MAP)]
+
+    def test_the_file_stays_a_plain_list_of_urls_except_for_flagged_ones(self, wl):
+        wl.watch(MAP, True); wl.watch(GRAPH + "&token=SECRET")
+        text = open(hotcache.WATCHLIST_PATH).read()
+        assert "SECRET" not in text
+        assert json.loads(text) == sorted(
+            [{"url": hotcache.normalize_watch_url(MAP), "all_models": True}, hotcache.normalize_watch_url(GRAPH)],
+            key=lambda e: e["url"] if isinstance(e, dict) else e)
+
+    def test_a_file_written_before_the_flag_existed_loads_with_it_off(self, wl):
+        open(hotcache.WATCHLIST_PATH, "w").write(json.dumps([MAP, GRAPH]))
+        fresh = hotcache.WatchList()
+        fresh.load_persisted()
+        assert len(_urls(fresh)) == 2 and _every(fresh) == []
+
+    def test_damaged_entries_are_skipped_the_rest_load(self, wl):
+        open(hotcache.WATCHLIST_PATH, "w").write(json.dumps(
+            [{"url": MAP, "all_models": True}, {"all_models": True}, {"url": 5}, 7, None, {"url": GRAPH}]))
+        fresh = hotcache.WatchList()
+        fresh.load_persisted()
+        assert _urls(fresh) == sorted([hotcache.normalize_watch_url(MAP), hotcache.normalize_watch_url(GRAPH)])
+        assert _every(fresh) == [hotcache.normalize_watch_url(MAP)]
+
+    def test_a_stored_flag_on_an_invalid_url_is_skipped(self, wl):
+        open(hotcache.WATCHLIST_PATH, "w").write(json.dumps([{"url": "http://x/nope", "all_models": True}]))
+        fresh = hotcache.WatchList()
+        fresh.load_persisted()
+        assert _urls(fresh) == [] and _every(fresh) == []
 
     @pytest.mark.parametrize("content", [None, "", "{not json", "42", '{"a": 1}'])
     def test_a_missing_or_corrupt_file_starts_an_empty_list(self, wl, content):
@@ -153,21 +240,32 @@ class TestThroughTheCacheWriter:
 
     def test_watch_list_unwatch_over_the_writer(self, writer):
         assert hotcache.watch(MAP + "&token=zzz") == {"ok": True}
-        assert hotcache.list_watched() == {"urls": [hotcache.normalize_watch_url(MAP)]}
+        assert hotcache.list_watched() == {"urls": [hotcache.normalize_watch_url(MAP)], "all_models": []}
         assert hotcache.watch("http://x/map/models/t/?width=1")["ok"] is False
         assert hotcache.unwatch(MAP) == {"ok": True}
-        assert hotcache.list_watched() == {"urls": []}
+        assert hotcache.list_watched() == {"urls": [], "all_models": []}
+
+    def test_the_every_model_flag_goes_over_the_writer_too(self, writer):
+        norm = hotcache.normalize_watch_url(MAP)
+        assert hotcache.watch(MAP, True) == {"ok": True}
+        assert hotcache.list_watched() == {"urls": [norm], "all_models": [norm]}
+        assert hotcache.watch(MAP) == {"ok": True}                                 # watching it again leaves the flag
+        assert hotcache.list_watched()["all_models"] == [norm]
+        assert hotcache.watch(MAP, False) == {"ok": True}
+        assert hotcache.list_watched() == {"urls": [norm], "all_models": []}
 
     def test_the_list_survives_a_restart_of_the_writer(self, monkeypatch, tmp_path):
         monkeypatch.setattr(hotcache, "WATCHLIST_PATH", str(tmp_path / "w.json"))
         first = self._start(monkeypatch)
         try:
-            hotcache.watch(MAP); hotcache.watch(GRAPH)
+            hotcache.watch(MAP, True); hotcache.watch(GRAPH)
         finally:
             first.terminate(); first.join(5)
         second = self._start(monkeypatch)                                      # a NEW writer process, new port
         try:
-            assert hotcache.list_watched() == {"urls": sorted([hotcache.normalize_watch_url(MAP), hotcache.normalize_watch_url(GRAPH)])}
+            assert hotcache.list_watched() == {
+                "urls": sorted([hotcache.normalize_watch_url(MAP), hotcache.normalize_watch_url(GRAPH)]),
+                "all_models": [hotcache.normalize_watch_url(MAP)]}                # (the every-model flag too)
         finally:
             second.terminate(); second.join(5)
 

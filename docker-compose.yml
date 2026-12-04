@@ -67,6 +67,7 @@ services:
       # WR_NBM_UPSAMPLE: "1"
       # NBM_REGION: "co"
       # NBM_TTL_SECONDS: "3600"
+      # WR_DECODED_STORE: "0"           # keep decoded forecast frames in memory instead of on disk (see README)
 
       # CACHE_DIR / WR_AUTH_DIR / LOG_DIR default to /data in the image; leave
       # them unless you remap the volume below.

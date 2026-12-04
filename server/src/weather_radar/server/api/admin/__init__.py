@@ -12,6 +12,8 @@ configured, access falls back to localhost-only (so a bare dev run is usable
 but a public deployment isn't wide open by default).
 """
 
+from typing import Optional
+
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -48,6 +50,8 @@ def _authorize(request: Request):
 
 class WatchBody(BaseModel):
     url: str
+    # Also keep every model of the legend's dropdown hot for this URL's area. Omitted: leave as it was.
+    all_models: Optional[bool] = None
 
 
 @router.get("/hotcache", response_class=JSONResponse)
@@ -119,7 +123,7 @@ def hotcache_add(request: Request, body: WatchBody):
     if not url:
         raise HTTPException(status_code=400, detail="url is required")
     try:
-        result = hotcache.watch(url)
+        result = hotcache.watch(url, body.all_models)
     except hotcache.HotCacheUnavailable:
         raise HTTPException(status_code=503, detail="hot-cache unavailable")
     if not result.get("ok"):

@@ -353,11 +353,16 @@ class TestFrameAndOutput:
     @pytest.mark.parametrize("mode,fw,ar,expect", [
         ("card", "480", "", (480, 240)), ("card", "480", "16:9", (480, 270)),
         ("card", "480", "75%", (480, 360)), ("card", "600", "1:1", (600, 600)),
+        # anything Home Assistant accepts can be typed: "x" for the colon, a lone number (1.78 is 1.78:1), a
+        # percentage with decimals, spaces, any ratio at all
+        ("card", "480", "16x9", (480, 270)), ("card", "480", "1.78", (480, 270)),
+        ("card", "480", "56.25%", (480, 270)), ("card", "480", " 4 : 3 ", (480, 360)),
+        ("card", "480", "21:9", (480, 206)), ("card", "360", "9:16", (360, 640)),
     ])
     def test_card_height_follows_home_assistants_aspect_ratio_rules(self, pv, mode, fw, ar, expect):
         open_preview, _ = pv
         pg = open_preview()
-        pg.select_option("#mode", mode); pg.fill("#fw", fw); pg.select_option("#ar", ar)
+        pg.select_option("#mode", mode); pg.fill("#fw", fw); pg.fill("#ar", ar)
         pg.uncheck("#fit")
         got = pg.evaluate("(() => { const f = document.getElementById('frame'); return [parseInt(f.style.width), parseInt(f.style.height)] })()")
         assert tuple(got) == expect
@@ -365,7 +370,7 @@ class TestFrameAndOutput:
     def test_other_card_types_and_yaml(self, pv):
         open_preview, _ = pv
         pg = open_preview()
-        pg.select_option("#mode", "card"); pg.select_option("#ar", "16:9")
+        pg.select_option("#mode", "card"); pg.fill("#ar", "16:9")
         assert "aspect_ratio: 16:9" in pg.inner_text("#yamlOut")
         pg.select_option("#mode", "sections")
         assert "aspect_ratio:" not in pg.inner_text("#yamlOut") and "grid" in pg.inner_text("#yamlOut")
@@ -758,11 +763,102 @@ class TestZoom:
         assert "default zoom" in text and "fit the area" not in text
 
 
+class TestAspectRatioBox:
+    """The aspect ratio is a text box (anything Home Assistant accepts) with a dropdown of common values."""
+
+    @staticmethod
+    def _size(pg):
+        return tuple(pg.evaluate("(() => { const f = document.getElementById('frame'); return [parseInt(f.style.width), parseInt(f.style.height)] })()"))
+
+    def test_it_is_a_text_box_and_the_dropdown_lists_the_common_ratios(self, pv):
+        open_preview, errors = pv
+        pg = open_preview()
+        assert pg.evaluate("document.getElementById('ar').type") == "text"
+        assert pg.get_attribute("#ar", "placeholder") == "default (50%)"
+        offered = pg.evaluate("[...document.querySelectorAll('#arPreset option')].map(o => o.value)")
+        assert {"75%", "100%", "16:9", "4:3", "1:1", "21:9"} <= set(offered), offered
+        assert errors == []
+
+    @pytest.mark.parametrize("value,expect", [("16:9", (480, 270)), ("4:3", (480, 360)), ("1:1", (480, 480)),
+                                              ("75%", (480, 360)), ("21:9", (480, 206)), ("9:16", (480, 853))])
+    def test_picking_a_common_ratio_fills_the_box_and_sizes_the_card(self, pv, value, expect):
+        open_preview, errors = pv
+        pg = open_preview()
+        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.uncheck("#fit")
+        pg.select_option("#arPreset", value)
+        assert pg.input_value("#ar") == value and pg.input_value("#arPreset") == ""      # filled; the picker back to its prompt
+        assert self._size(pg) == expect
+        assert f"aspect_ratio: {value}" in pg.inner_text("#yamlOut")
+        assert errors == []
+
+    def test_the_default_entry_empties_the_box(self, pv):
+        open_preview, errors = pv
+        pg = open_preview()
+        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.uncheck("#fit")
+        pg.fill("#ar", "100%")
+        pg.select_option("#arPreset", "-")
+        assert pg.input_value("#ar") == "" and self._size(pg) == (480, 240)
+        assert "aspect_ratio" not in pg.inner_text("#yamlOut")
+        assert errors == []
+
+    def test_a_picked_ratio_can_be_edited_by_hand(self, pv):
+        open_preview, errors = pv
+        pg = open_preview()
+        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.uncheck("#fit")
+        pg.select_option("#arPreset", "16:9")
+        pg.fill("#ar", "2.35:1")
+        assert self._size(pg) == (480, 204) and "aspect_ratio: 2.35:1" in pg.inner_text("#yamlOut")
+        assert errors == []
+
+    def test_the_yaml_gets_the_ratio_in_the_form_home_assistant_reads(self, pv):
+        open_preview, _ = pv
+        pg = open_preview()
+        pg.select_option("#mode", "card")
+        for typed, written in [(" 16 : 9 ", "16:9"), ("16X9", "16x9"), ("50 %", "50%"), ("1.78", "1.78")]:
+            pg.fill("#ar", typed)
+            assert f"aspect_ratio: {written}\n" in pg.inner_text("#yamlOut") + "\n", (typed, pg.inner_text("#yamlOut"))
+
+    @pytest.mark.parametrize("typed", ["banana", "0", "0%", "-5%", "16:0", "16:9:1", "1,5", "%", "1e2"])
+    def test_text_that_is_not_a_ratio_is_flagged_and_not_written_to_the_yaml(self, pv, typed):
+        open_preview, errors = pv
+        pg = open_preview()
+        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.uncheck("#fit")
+        pg.fill("#ar", typed)
+        assert "bad" in pg.get_attribute("#ar", "class")                                   # shown in red
+        assert self._size(pg) == (480, 240)                                                # sized as the default meanwhile
+        yaml = pg.inner_text("#yamlOut")
+        assert "\naspect_ratio:" not in yaml and "aspect_ratio ignored" in yaml            # and said so, as a comment
+        pg.fill("#ar", "16:9")
+        assert "bad" not in (pg.get_attribute("#ar", "class") or "")                      # fixing it clears the flag
+        assert self._size(pg) == (480, 270)
+        assert errors == []
+
+    def test_the_text_is_saved_with_the_rest_of_the_page_and_comes_back(self, pv):
+        open_preview, errors = pv
+        pg = open_preview()
+        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.uncheck("#fit")
+        pg.fill("#ar", "2.39:1")
+        saved = pg.evaluate("location.hash")
+        pg.close()
+        pg2 = open_preview(hash_=saved)
+        assert pg2.input_value("#ar") == "2.39:1"
+        pg2.uncheck("#fit")
+        assert self._size(pg2) == (480, 201)
+        assert errors == []
+
+    def test_a_huge_ratio_is_kept_to_a_sane_frame(self, pv):
+        open_preview, _ = pv
+        pg = open_preview()
+        pg.select_option("#mode", "card"); pg.fill("#fw", "480"); pg.uncheck("#fit")
+        pg.fill("#ar", "1000%")
+        assert self._size(pg) == (480, 4000)
+
+
 class TestWidthPresets:
     def test_a_phone_width_preset_sizes_the_frame_and_the_saved_state(self, pv):
         open_preview, errors = pv
         pg = open_preview()
-        pg.select_option("#ar", "100%")
+        pg.fill("#ar", "100%")
         pg.select_option("#wPreset", "377")
         assert pg.input_value("#fw") == "377" and pg.input_value("#wPreset") == ""     # applied, picker back to its prompt
         size = pg.evaluate("(() => { const f = document.getElementById('frame'); return [f.offsetWidth, f.offsetHeight] })()")

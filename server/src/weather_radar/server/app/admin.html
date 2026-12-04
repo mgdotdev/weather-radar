@@ -72,6 +72,15 @@
         </div>
         <button class="primary" id="addBtn">Add</button>
       </div>
+      <label class="check" for="allModels" style="display:flex; align-items:center; gap:8px; margin-top:10px; cursor:pointer;">
+        <input type="checkbox" id="allModels" />
+        <span>Also keep <b>every model</b> hot for this area</span>
+      </label>
+      <div class="hint" id="allModelsHint">
+        Builds a bundle for every model in the map legend's dropdown, not only the one in the URL, so
+        switching models there is instant. That is one bundle per model per area: more build time and
+        disk. Only applies to map URLs.
+      </div>
       <div class="hint">
         Map URLs (<code>/map/models/&hellip;</code>) and graph URLs
         (<code>/graph/?lat&amp;lon</code>) are supported. A bundle is keyed by the
@@ -88,7 +97,7 @@
       </div>
       <table>
         <thead>
-          <tr><th style="width:170px;">Preview</th><th>URL</th><th style="width:90px;">Actions</th></tr>
+          <tr><th style="width:170px;">Preview</th><th>URL</th><th style="width:110px;" title="Also keep every model of the legend's dropdown hot for this area">Every model</th><th style="width:90px;">Actions</th></tr>
         </thead>
         <tbody id="rows"></tbody>
       </table>
@@ -291,9 +300,10 @@
       const urls = (list && list.urls) || []
       if (!urls.length) {
         const tr = document.createElement("tr")
-        tr.innerHTML = '<td colspan="3" class="empty">No URLs are being kept hot yet.</td>'
+        tr.innerHTML = '<td colspan="4" class="empty">No URLs are being kept hot yet.</td>'
         rowsEl.appendChild(tr)
       } else {
+        const every = new Set((list && list.all_models) || [])
         for (const u of urls) {
           const tr = document.createElement("tr")
 
@@ -311,6 +321,22 @@
           a.textContent = u
           tdUrl.appendChild(a)
 
+          // Every model: keep each model of the legend's dropdown hot for this area (map URLs only).
+          const tdEvery = document.createElement("td")
+          if (isMapUrl(u)) {
+            const cb = document.createElement("input")
+            cb.type = "checkbox"
+            cb.className = "everyModel"
+            cb.checked = every.has(u)
+            cb.title = "Also keep every model of the legend's dropdown hot for this area"
+            cb.setAttribute("aria-label", "Keep every model hot for " + u)
+            cb.addEventListener("change", () => setEveryModel(u, cb))
+            tdEvery.appendChild(cb)
+          } else {
+            tdEvery.textContent = "\u2014"
+            tdEvery.title = "Only map URLs have models to switch between"
+          }
+
           // Actions.
           const tdAct = document.createElement("td")
           const btn = document.createElement("button")
@@ -318,7 +344,7 @@
           btn.addEventListener("click", () => remove(u))
           tdAct.appendChild(btn)
 
-          tr.appendChild(tdPrev); tr.appendChild(tdUrl); tr.appendChild(tdAct)
+          tr.appendChild(tdPrev); tr.appendChild(tdUrl); tr.appendChild(tdEvery); tr.appendChild(tdAct)
           rowsEl.appendChild(tr)
 
           // Static thumbnail: OSM tiles + the area rectangle on a canvas.
@@ -342,12 +368,31 @@
       }
     }
 
+    // A map URL (as opposed to a graph's): the ones with a legend dropdown of models to switch between.
+    function isMapUrl(u) {
+      try { return /^\/map\/models\/[^/]+/.test(new URL(u).pathname) } catch (_) { return false }
+    }
+
+    async function setEveryModel(url, cb) {
+      cb.disabled = true
+      try {
+        await api("POST", { url, all_models: cb.checked })
+        setMsg(cb.checked ? "Every model will be kept hot for that area." : "Back to the one model for that area.", "ok")
+      } catch (e) {
+        cb.checked = !cb.checked
+        setMsg("Could not change it: " + e.message, "err")
+      } finally {
+        cb.disabled = false
+      }
+    }
+
     async function add() {
       const url = urlEl.value.trim()
       if (!url) { setMsg("Enter a URL first.", "err"); return }
       $("addBtn").disabled = true
       try {
-        const res = await api("POST", { url })
+        // (the box is only sent when ticked: watching a URL again must not switch off what was set on it)
+        const res = await api("POST", $("allModels").checked ? { url, all_models: true } : { url })
         setMsg("Added.", "ok")
         urlEl.value = ""
         await refresh()

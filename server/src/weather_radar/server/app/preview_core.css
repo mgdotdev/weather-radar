@@ -25,6 +25,8 @@
   #bar { background: #2a2a2a; padding: 8px 12px; border-bottom: 1px solid #444;
          display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; }
   #bar input[type=number] { width: 78px; }
+  #bar #ar { width: 92px; }
+  input.bad, input.bad:focus, input.bad:focus-visible { border-color: #e5484d; outline-color: #e5484d; box-shadow: 0 0 0 1px #e5484d; }
   #stage { flex: 1; overflow: auto; padding: 16px; }
   #info { color: #9ab; font-size: 12px; margin-bottom: 6px; }
   #frameWrap { display: inline-block; transform-origin: 0 0; background: #000;

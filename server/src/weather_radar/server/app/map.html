@@ -4,6 +4,18 @@
     <script src="https://unpkg.com/maplibre-gl@^4.7.1/dist/maplibre-gl.js"></script>
     <link href="https://unpkg.com/maplibre-gl@^4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
     <style>
+      /* Stacking order of what sits over the map (z-index, low to high). The legend, and the scrub bar that is its
+         controls moved out, are above everything drawn on the map, so a pin or its box dragged over it goes under it;
+         everything that is opened on purpose is above the legend, so it is never covered by it.
+           100  pin connector lines
+           101  cursor box, pin markers, pin boxes
+           102  legend, floating scrub bar
+           103  right-click menu
+           104  loading spinner, area-drawing rectangle
+           105  area-drawing hint
+           106  address search
+           110  graph / forecast window
+         (The pin markers and boxes are made in script, with z-index 101.) */
       :root {
         --wr-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
         --wr-accent: #1565c0;
@@ -105,7 +117,7 @@
     <!-- Color legend (draggable), shown once the field renders. Fixed width
          so it never grows/shrinks as the (variable-length) timestamp updates. -->
     <div id="legend" class="wr-glass" style="
-        position: fixed; top: 50px; left: 20px; z-index: 100;
+        position: fixed; top: 50px; left: 20px; z-index: 102;
         display: none; box-sizing: border-box;
         width: 360px;
         padding: 10px 12px;
@@ -270,7 +282,7 @@
          at the bottom-center of the map, outside the legend, so it is never scaled by
          the legend size. -->
     <div id="scrubberFloatBar" class="wr-glass" style="position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%);
-        z-index: 100; display: none; width: min(760px, calc(100vw - 32px)); box-sizing: border-box;
+        z-index: 102; display: none; width: min(760px, calc(100vw - 32px)); box-sizing: border-box;
         padding: 8px 12px 6px; font-size: 12px;
         user-select: none;"></div>
 
@@ -289,7 +301,7 @@
 
     <!-- Right-click context menu. -->
     <div id="contextMenu" style="
-        position: fixed; z-index: 102; display: none;
+        position: fixed; z-index: 103; display: none;
         background: #fff; border: 1px solid rgba(0,0,0,0.2); border-radius: 6px;
         box-shadow: 0 2px 8px rgba(0,0,0,0.25); font-family: sans-serif;
         font-size: 13px; color: #222; overflow: hidden; min-width: 160px;">
@@ -370,11 +382,11 @@
 
     <!-- Rubber-band rectangle for "Draw observed area" (shown only while
          drawing; positioned/sized in JS). -->
-    <div id="drawRect" style="position:fixed; z-index:103; display:none;
+    <div id="drawRect" style="position:fixed; z-index:104; display:none;
       border:2px dashed #1565c0; background:rgba(21,101,192,0.12);
       pointer-events:none;"></div>
     <!-- Hint banner shown while in draw mode. -->
-    <div id="drawHint" style="position:fixed; z-index:104; display:none;
+    <div id="drawHint" style="position:fixed; z-index:105; display:none;
       top:12px; left:50%; transform:translateX(-50%);
       background:rgba(21,101,192,0.95); color:#fff; font-family:sans-serif;
       font-size:13px; padding:6px 14px; border-radius:16px;
@@ -385,7 +397,7 @@
     <style>@keyframes wrspin { to { transform: rotate(360deg); } }</style>
     <div id="spinner" style="
         position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
-        z-index: 103; display: none; pointer-events: none;
+        z-index: 104; display: none; pointer-events: none;
         text-align: center; font-family: sans-serif; color: #1565c0;">
       <div style="width: 44px; height: 44px; margin: 0 auto 6px;
           border: 5px solid rgba(21,101,192,0.25); border-top-color: #1565c0;

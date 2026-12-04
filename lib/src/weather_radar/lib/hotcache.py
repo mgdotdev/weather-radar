@@ -59,13 +59,15 @@ def _check_url(url):
 class WatchList:
     def __init__(self):
         self._lock = threading.Lock()
-        self._urls = set()
+        self._urls = {}                 # watched url -> also keep EVERY model of the legend's dropdown hot for its area?
 
     # ---- public (manager) API ----
-    def watch(self, url):
+    def watch(self, url, all_models=None):
         """Start keeping `url` hot. The url is normalized (token stripped) so the
         persisted list never holds a secret and two requests differing only by
-        their token are the SAME watched url."""
+        their token are the SAME watched url. `all_models` says whether to also build every other
+        model of the legend's dropdown for its area (so switching models is instant); None leaves
+        that as it was (off for a new url), so watching a url again doesn't switch it off."""
         url = normalize_watch_url(url)
         try:
             _check_url(url)
@@ -73,29 +75,35 @@ class WatchList:
             logger.warning("hotcache: cannot watch %s: %s", url, e)
             return json.dumps({"ok": False, "error": str(e)})
         with self._lock:
-            self._urls.add(url)
+            if all_models is None:
+                all_models = self._urls.get(url, False)
+            self._urls[url] = bool(all_models)
             self._persist_locked()
-        logger.warning("hotcache: watching %s", url)
+        logger.warning("hotcache: watching %s%s", url, " (every model)" if all_models else "")
         return json.dumps({"ok": True})
 
     def unwatch(self, url):
         url = normalize_watch_url(url)
         with self._lock:
             existed = url in self._urls
-            self._urls.discard(url)
+            self._urls.pop(url, None)
             self._persist_locked()
         return json.dumps({"ok": existed})
 
     def list_watched(self):
+        """{"urls": every watched url, "all_models": those among them kept hot for every model}."""
         with self._lock:
-            return json.dumps({"urls": sorted(self._urls)})
+            return json.dumps({"urls": sorted(self._urls),
+                               "all_models": sorted(u for u, every in self._urls.items() if every)})
 
     # ---- internals ----
     def _persist_locked(self):
         try:
             tmp = WATCHLIST_PATH + ".tmp"
             with open(tmp, "w") as f:
-                json.dump(sorted(self._urls), f)
+                # A plain url, or {"url", "all_models": true} for one kept hot for every model.
+                json.dump([{"url": u, "all_models": True} if every else u
+                           for u, every in sorted(self._urls.items())], f)
             os.replace(tmp, WATCHLIST_PATH)
         except Exception:
             logger.warning("hotcache: failed to persist watch-list", exc_info=True)
@@ -108,9 +116,11 @@ class WatchList:
             return
         if not isinstance(urls, list):
             return                      # valid JSON, but not a list of urls: ignore it
-        for url in urls:
-            if isinstance(url, str):
-                self.watch(url)
+        for entry in urls:
+            if isinstance(entry, str):
+                self.watch(entry)
+            elif isinstance(entry, dict) and isinstance(entry.get("url"), str):
+                self.watch(entry["url"], bool(entry.get("all_models")))
 
 
 # --- Client side (used by the admin API, the builder and the web workers) ------
@@ -123,8 +133,8 @@ def _call(name, *args):
         raise HotCacheUnavailable() from e
 
 
-def watch(url):
-    return _call("watch", url)
+def watch(url, all_models=None):
+    return _call("watch", url, all_models)
 
 
 def unwatch(url):
