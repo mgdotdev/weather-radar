@@ -1953,10 +1953,17 @@ class TestWindArrows:
         return out
 
     def test_each_arrow_bends_along_the_wind_it_travels_in(self, page):
+        # An arrow's body is the path it travelled (see the snake test), so it follows the wind of the time it
+        # was made in: judge it against the wind now only for arrows seeded since the timeline was paused,
+        # when the field no longer changes.
         pg = self._open(page[0].context, "&windPause=freeze")
         self._pause(pg)
-        pg.wait_for_timeout(800)
+        old = {(a["id"], a["gen"]) for a in pg.evaluate("window.__wind()")["arrows"]}
+        pg.wait_for_function("""(old) => window.__wind().arrows.filter(a => a.drawn && !old.includes(a.id + ':' + a.gen)).length >= 120""",
+                             arg=[f"{i}:{g}" for i, g in old], timeout=60000)
+        pg.wait_for_timeout(300)
         d = pg.evaluate("window.__wind({paths: true})")
+        d["arrows"] = [a for a in d["arrows"] if (a["id"], a["gen"]) not in old]
         checked = bent = 0
         for a in d["arrows"]:
             g = a["geo"]
@@ -1978,6 +1985,67 @@ class TestWindArrows:
                 break
         assert checked > 200
         assert bent >= 5                                                      # and some really do curve
+        pg.close()
+
+    # The head's screen track, sampled every animation frame for `ms`, then each arrow's drawn body.
+    TRACKS_JS = r"""(ms) => new Promise(res => {
+      const tracks = new Map(), t0 = performance.now()
+      const tick = () => {
+        const d = window.__wind()
+        for (const a of d.arrows) {
+          if (a.dying || !(a.fade > 0.3)) continue
+          const k = a.id + ':' + a.gen, t = tracks.get(k) || tracks.set(k, []).get(k), q = t[t.length - 1]
+          if (!q || Math.hypot(a.x - q[0], a.y - q[1]) > 0.4) t.push([a.x, a.y])
+        }
+        if (performance.now() - t0 < ms) return requestAnimationFrame(tick)
+        const end = window.__wind({ paths: true })
+        res({ tracks: [...tracks], arrows: end.arrows.filter(a => a.path && !a.dying).map(a => ({ key: a.id + ':' + a.gen, path: a.path, len: a.len })) })
+      }
+      requestAnimationFrame(tick)
+    })"""
+
+    @staticmethod
+    def _off_the_track(track, path):
+        """How far (px) the body's points, as far back as the head was watched, lie from the head's track.
+        The body runs tail first, so walk it from the head. Returns the largest such gap, or None."""
+        def seg_dist(q, a, b):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            n = dx * dx + dy * dy
+            t = 0.0 if n == 0 else max(0.0, min(1.0, ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / n))
+            return math.hypot(q[0] - a[0] - t * dx, q[1] - a[1] - t * dy)
+        watched = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(track, track[1:]))
+        if watched < 12 or len(track) < 4:
+            return None
+        worst, arc = 0.0, 0.0
+        for a, b in zip(reversed(path[1:]), reversed(path[:-1])):                    # from the head backward
+            arc += math.hypot(b[0] - a[0], b[1] - a[1])
+            if arc > 0.9 * watched:
+                break
+            worst = max(worst, min(seg_dist(b, track[i], track[i + 1]) for i in range(len(track) - 1)))
+        return worst
+
+    def test_the_body_stays_on_the_path_the_head_travelled(self, page):
+        """Like a snake: when the wind turns, the head turns and the body stays on the way it came."""
+        pg = self._open(page[0].context, "&windSpeed=0.1", dt=3600, speed=8)            # slow arrows in a changing wind
+        r = pg.evaluate(self.TRACKS_JS, 7000)
+        tracks = dict((k, t) for k, t in r["tracks"])
+        gaps = []
+        for a in r["arrows"]:
+            g = self._off_the_track(tracks.get(a["key"], []), a["path"])
+            if g is not None:
+                gaps.append(g)
+        assert len(gaps) >= 15, len(gaps)
+        gaps.sort()
+        assert gaps[len(gaps) * 9 // 10] < 2.5, gaps                                  # 9 in 10 within 2.5 px of the head's path
+        pg.close()
+
+    def test_the_arrows_are_never_more_opaque_than_seven_tenths(self, page):
+        pg = self._open(page[0].context, "&windPause=freeze&windGusts=1")
+        self._pause(pg)
+        pg.wait_for_timeout(800)
+        assert float(pg.evaluate("getComputedStyle(document.getElementById('windCanvas')).opacity")) == pytest.approx(0.7)
+        d = pg.evaluate("window.__wind()")
+        assert max(a["alpha"] for a in d["arrows"] if a["alpha"] is not None) > 0.9      # (arrows still reach full strength on the canvas)
         pg.close()
 
     def test_an_arrows_length_is_measured_along_its_curve(self, page):
@@ -2158,7 +2226,11 @@ class TestWindArrows:
         pg.wait_for_timeout(2000)                               # (a frame already on its way when pausing lands first)
         frame = pg.evaluate("window.__wind().frameT")
         before = pg.evaluate("() => { const d = window.__wind(); return d.arrows.concat(d.gusts).map(a => a.id + ':' + a.gen) }")
-        pg.wait_for_timeout(6000)                               # (new arrows have started since)
+        # (wait for new arrows to have started since, as many as the check needs: how many come in a given time
+        # depends on how many frames a busy machine draws)
+        pg.wait_for_function("""(before) => { const old = new Set(before), d = window.__wind()
+            return d.arrows.concat(d.gusts).filter(a => a.chance !== null && !old.has(a.id + ':' + a.gen)).length >= 60 }""",
+                             arg=before, timeout=90000)
         assert pg.evaluate("window.__wind().frameT") == frame   # (the same frame all along)
         rows = pg.evaluate("""(before) => { const old = new Set(before), d = window.__wind()
             return d.arrows.concat(d.gusts).filter(a => a.chance !== null && !old.has(a.id + ':' + a.gen))
@@ -2565,8 +2637,10 @@ class TestWindArrows:
         assert checked["in"] >= 20 and checked["out"] >= 5 and checked[needs] >= 10, checked
         pg.close()
 
-    def _fade_in_times(self, pg, ms=10000):
-        return pg.evaluate("""(ms) => new Promise(res => {
+    def _fade_in_times(self, pg, ms=10000, until=1e9):
+        """Fade-ins seen finishing, for `ms` at most (or until `until` of them have: a busy machine draws
+        fewer frames, so a fixed time can see too few)."""
+        return pg.evaluate("""([ms, until]) => new Promise(res => {
           const t0 = performance.now(), born = new Map(), done = []
           const tick = () => {
             for (const a of window.__wind().arrows) {
@@ -2578,10 +2652,10 @@ class TestWindArrows:
               if (b && a.fadeIn >= 1) { born.set(k, null); done.push({ age: a.age, travelled: a.travelled, before: b.before, len: a.len, lo: b.lo, hi: b.hi }) }
               else if (b) b.before = a.travelled
             }
-            if (performance.now() - t0 > ms) return res(done)
+            if (done.length >= until || performance.now() - t0 > ms) return res(done)
             setTimeout(tick, 30)
           }
-          tick() })""", ms)
+          tick() })""", [ms, until])
 
     def test_faster_arrows_fade_in_sooner_over_about_one_arrow_length(self, page):
         pg = self._open(page[0].context)
@@ -2609,7 +2683,7 @@ class TestWindArrows:
         for query in ("&windPause=freeze", "&windSpeed=0.01"):
             pg = self._open(page[0].context, query)
             self._pause(pg)
-            done = self._fade_in_times(pg, 7000)
+            done = self._fade_in_times(pg, 60000, until=12)
             assert len(done) >= 10, (query, len(done))
             # exactly 1800 ms by the rule; seen up to a polling interval plus one (<=100 ms) frame later
             assert all(1800 - 20 <= d["age"] <= 1800 + 120 for d in done), (query, [round(d["age"]) for d in done])

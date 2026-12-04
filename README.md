@@ -160,7 +160,8 @@ wind it is moving in, so it bends where the wind curves, and its head points the
 wind blows at the tip. Each arrow fades in over the first arrow-length it travels on screen
 and out over the last, so faster arrows appear and disappear faster and every arrow is
 fully drawn by the time it has moved one body-length; a fade never takes less than 0.3 s
-(no popping) or more than 1.8 s (so slow or frozen arrows still come and go). One that
+(no popping) or more than 1.8 s (so slow or frozen arrows still come and go). The arrows are never
+more opaque than 70%, however strong the wind. One that
 reaches the edge of the data carries on past it in a straight line, with the last wind it
 had (there is no data beyond to steer it), fading out over that same distance. While the animation is paused they keep drifting
 through the frozen frame; add `windPause=freeze` to the URL to stop them (a
