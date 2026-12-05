@@ -244,3 +244,55 @@ class TestFitsAreUnchanged:
         a, b = series(in_memory), series(stored)
         assert b.dtype == np.float32 and a.shape == b.shape
         np.testing.assert_allclose(b, a, rtol=1e-6, atol=1e-5, equal_nan=True)
+
+
+class TestAFailureIsReportedOnceNotPerFrame:
+    """Whatever stops frames being stored (a writer left running from older code, a read-only disk) stops every
+    frame of a cycle: one report with its traceback, not hundreds."""
+
+    @pytest.fixture(autouse=True)
+    def _fresh(self, monkeypatch):
+        from weather_radar.lib import decoded
+        monkeypatch.setattr(decoded, "_warned_at", None)
+        monkeypatch.setattr(decoded, "_skipped", 0)
+
+    @pytest.fixture
+    def broken(self, monkeypatch):
+        from weather_radar.lib import cachewriter
+
+        def outdated(*a, **k):
+            raise cachewriter.WriterOutdated("the running cache writer is older than this server")
+
+        def boom(*a, **k):
+            raise RuntimeError("disk is read-only")
+        monkeypatch.setattr(cachewriter, "write_decoded_grid", outdated)
+        monkeypatch.setattr(cachewriter, "store_decoded", boom)
+
+    def _store(self, nbm_dir, n):
+        return [nbm._keep_decoded(_record(nbm_dir, fhour=h), 1000 + h, _values(h)) for h in range(1, n + 1)]
+
+    def test_one_traceback_for_a_whole_cycle_of_failures(self, nbm_dir, broken, caplog):
+        import logging
+        with caplog.at_level(logging.WARNING):
+            frames = self._store(nbm_dir, 40)
+        assert all(f.dtype == np.float32 and f.shape == (N,) for f in frames)            # every frame still came back, in memory
+        reports = [r for r in caplog.records if "not being stored" in r.getMessage()]
+        assert len(reports) == 1 and reports[0].exc_info                                  # one report, with its traceback
+
+    def test_it_reports_again_after_a_minute_and_says_how_many_it_skipped(self, nbm_dir, broken, caplog, monkeypatch):
+        import logging
+        from weather_radar.lib import decoded
+        clock = [1000.0]
+        monkeypatch.setattr(decoded.time, "monotonic", lambda: clock[0])
+        with caplog.at_level(logging.WARNING):
+            self._store(nbm_dir, 10)
+            clock[0] += decoded._WARN_EVERY + 1
+            self._store(nbm_dir, 3)
+        reports = [r.getMessage() for r in caplog.records if "not being stored" in r.getMessage()]
+        assert len(reports) == 2 and "9 more frames" in reports[1]
+
+    def test_a_healthy_store_says_nothing(self, nbm_dir, no_writer, caplog):
+        import logging
+        with caplog.at_level(logging.WARNING):
+            self._store(nbm_dir, 5)
+        assert not [r for r in caplog.records if "not being stored" in r.getMessage()]

@@ -18,6 +18,7 @@ Callers: lib/nbm.py, lib/aqi.py. The writer's side is cachewriter.write_decoded_
 import logging
 import os
 import struct
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,26 @@ MAGIC = b"WRG1"
 HEADER = 32                      # magic, epoch (int64), cell count (int64), source size (int64), padding
 MIN_CELLS = 100_000              # smaller grids (tests, regional fixtures) just stay in memory
 STORE = os.environ.get("WR_DECODED_STORE", "1") != "0"        # 0: keep the frames in memory instead (as float32)
+
+
+_WARN_EVERY = 60.0               # seconds between reports that frames are not being stored
+_warned_at = None
+_skipped = 0
+
+
+def _warn_not_stored(dec):
+    """Say that frames are not being stored (with the traceback), at most once a minute. A cause that hits every
+    frame of a cycle (a cache writer left running from older code, a read-only disk) would otherwise print its
+    traceback once per frame: hundreds of times for one problem. Call from inside an `except`."""
+    global _warned_at, _skipped
+    now = time.monotonic()
+    if _warned_at is None or now - _warned_at >= _WARN_EVERY:
+        more = f"; {_skipped} more frames since the last report" if _skipped else ""
+        logger.warning("decoded frames are not being stored, so they are kept in memory (first: %s%s)", dec, more,
+                       exc_info=True)
+        _warned_at, _skipped = now, 0
+    else:
+        _skipped += 1
 
 
 def blob(epoch, arr, source_size=0):
@@ -91,7 +112,7 @@ def keep(dec, epoch, vals, source_size=0, newer_than=None):
             if hit is not None and hit[1].size == arr.size:
                 return hit[1]
     except Exception:
-        logger.warning("decoded frame not stored for %s; keeping it in memory", dec, exc_info=True)
+        _warn_not_stored(dec)
     return arr
 
 

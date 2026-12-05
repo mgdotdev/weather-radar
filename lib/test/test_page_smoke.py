@@ -781,12 +781,21 @@ class TestLegendPanels:
         r = pg.evaluate("(() => { const b = document.getElementById('legend').getBoundingClientRect(); return [b.top, b.bottom] })()")
         assert r[1] <= bottom
         pg.click("#tabSettings")
-        pg.wait_for_timeout(300)
+        # (the legend moves itself back on screen after the tab changes: wait for that, however busy the machine is)
+        fits = """(h) => ["showAttribution", "lockLayout", "floatScrubber"].every(id => {
+            const b = document.getElementById(id).getBoundingClientRect(); return b.top >= 0 && b.bottom <= h })"""
+        try:
+            pg.wait_for_function(fits, arg=bottom, timeout=10000)
+        except Exception:
+            pass                                                                       # (the assertions below say what is wrong)
         for el in ("showAttribution", "lockLayout", "floatScrubber"):                 # the LAST options in the panel
             box = pg.evaluate("(id) => { const b = document.getElementById(id).getBoundingClientRect(); return [b.top, b.bottom] }", el)
             assert 0 <= box[0] and box[1] <= bottom, (el, box, bottom)
         pg.click("#tabControls")
-        pg.wait_for_timeout(300)
+        try:
+            pg.wait_for_function("(h) => document.getElementById('legend').getBoundingClientRect().bottom <= h", arg=bottom, timeout=10000)
+        except Exception:
+            pass
         assert pg.evaluate("document.getElementById('legend').getBoundingClientRect().bottom") <= bottom
         assert errors == []
 
