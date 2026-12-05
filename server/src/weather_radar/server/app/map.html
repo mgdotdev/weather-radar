@@ -3636,8 +3636,20 @@
       //       properties:{[model]:v, uom}}] }
       // Coordinate order is preserved EXACTLY as before (c0 -> lon slot, c1 ->
       // lat slot) so rendering is unchanged — this is purely a payload slimming.
+      // A frame's values, as numbers (null where missing): `vals` as they are, or a streamed frame's raw int16s
+      // decoded (stored / scale + offset; the sentinel is missing). See the fill's record handler.
+      function frameVals(data) {
+        if (Array.isArray(data.vals)) return data.vals
+        if (!(data.raw instanceof Int16Array)) return null
+        const raw = data.raw, n = raw.length, out = new Array(n)
+        const sc = data.scale || 1, off = data.offset || 0, sen = data.sentinel
+        for (let i = 0; i < n; i++) { const iv = raw[i]; out[i] = iv === sen ? null : iv / sc + off }
+        return out
+      }
+
       function normalizeFrame(data) {
         if (!data) return { points: [], uom: "" }
+        if (data.raw instanceof Int16Array && !Array.isArray(data.vals)) data = { ...data, vals: frameVals(data) }
         if (kind === "vector" && Array.isArray(data.vals) && Array.isArray(data.coords)) {
           // The wind: the lattice is listed k times and a frame holds the EAST values, the NORTH values
           // and (k = 4) the GUST speeds and their ensemble SPREAD. k is how often the lattice repeats (its
@@ -4017,14 +4029,15 @@
               // our range, but read both halves to be safe.
               const hi = head.getUint32(0, false), lo = head.getUint32(4, false)
               const epoch = hi * 4294967296 + lo
+              // Kept as the int16s it came as (2 bytes a value, in its own small buffer); they are turned into
+              // numbers only when the frame is read (see frameVals). A JS array of numbers costs ~4x as much, and
+              // a large area at a fine step holds thousands of frames: a 275 x 412 km card at 5 minutes for 10
+              // days is 2,881 frames x 18,000 points x 4 (the wind), ~1.6 GB that way; ~0.4 GB this way.
               const n = (payload.length - 8) >> 1
-              const vals = new Array(n)
+              const raw = new Int16Array(n)
               const vdv = new DataView(payload.buffer, payload.byteOffset + 8, n * 2)
-              for (let i = 0; i < n; i++) {
-                const iv = vdv.getInt16(i * 2, true)   // little-endian int16
-                vals[i] = (iv === sentinel) ? null : (iv / scale + offset)
-              }
-              const rec = { time: epoch, uom: gridUom, coords: gridCoords, vals }
+              for (let i = 0; i < n; i++) raw[i] = vdv.getInt16(i * 2, true)   // little-endian int16
+              const rec = { time: epoch, uom: gridUom, coords: gridCoords, raw, scale, offset, sentinel }
               apiClient.put(keyOf(epoch), rec)
             }
 

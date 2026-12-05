@@ -405,6 +405,83 @@ class TestFloatingScrubber:
         assert errors == []
 
 
+class TestFramesAreStoredCompactly:
+    """A streamed frame is kept as the int16s it arrived as, not as an array of numbers: a large area at a fine step
+    holds thousands of frames (a 275 x 412 km card at 5 minutes for 10 days is 2,881 frames x ~18,000 points x 4 for
+    the wind), which as numbers filled a phone browser's memory. The values are decoded when a frame is read."""
+
+    HANDLER_START = "            const handleRecord = (payload) => {"
+    HANDLER_END = "            for (;;) {"
+
+    @staticmethod
+    def _source():
+        import weather_radar.server.app as app
+        return open(app.MAP_HTML, encoding="utf-8").read() if hasattr(app, "MAP_HTML") else app.map(MODEL, width=W, height=H, lat=LAT, lon=LON, dt=900)
+
+    def _run(self, js_body):
+        """Run the page's own record handler, frameVals and normalizeFrame (copied out verbatim) in Node."""
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node is not installed")
+        html = self._source()
+        grab = lambda a, b: html[html.index(a):html.index(b, html.index(a))]
+        handler = grab(self.HANDLER_START, self.HANDLER_END)
+        helpers = grab("      // A frame's values, as numbers (null where missing)", "      function normalizeFrame(data) {")
+        normalize = grab("      function normalizeFrame(data) {", "      // Snap an epoch onto the frame grid.")
+        prelude = """let kind = "observation", model = "temperature"
+const store = new Map(); const apiClient = { put: (k, v) => store.set(k, v) }
+const keyOf = (t) => "k" + t
+let gen = 0, loadGeneration = 0, myToken = 0, fillToken = 0
+let gridCoords = null, gridUom = "", gridN = 0, scale = 10, offset = 0, sentinel = -32768
+const header = (coords, sc, off, sen) => handleRecord(new TextEncoder().encode(JSON.stringify({ type: "grid", uom: "mph", coords, scale: sc, offset: off, sentinel: sen })))
+const frame = (epoch, ints) => { const p = new Uint8Array(8 + 2 * ints.length), dv = new DataView(p.buffer)
+  dv.setUint32(4, epoch, false); ints.forEach((v, i) => dv.setInt16(8 + 2 * i, v, true)); handleRecord(p) }
+"""
+        r = subprocess.run([node, "-e", prelude + handler + helpers + normalize + js_body], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr[-800:]
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_a_frame_is_kept_as_int16s(self):
+        out = self._run("""header([[0, 0], [1, 1], [2, 2]], 10, 0, -32768); frame(1000, [123, -32768, -50])
+const rec = store.get("k1000")
+console.log(JSON.stringify({ isInt16: rec.raw instanceof Int16Array, raw: Array.from(rec.raw), hasVals: "vals" in rec }))""")
+        assert out == {"isInt16": True, "raw": [123, -32768, -50], "hasVals": False}
+
+    def test_reading_it_gives_the_same_values_as_before_with_missing_ones_dropped(self):
+        out = self._run("""header([[0, 0], [1, 1], [2, 2], [3, 3]], 10, 5, -32768); frame(1000, [123, -32768, -50, 0])
+const f = normalizeFrame(store.get("k1000"))
+console.log(JSON.stringify(f.points.map(p => [p.lon, p.v])))""")
+        assert out == [[0, 17.3], [2, 0.0], [3, 5.0]]                  # stored / scale + offset; the sentinel is missing
+
+    def test_the_wind_reads_back_its_four_components(self):
+        out = self._run("""kind = "vector"
+const lat = [[0, 0], [1, 1]]
+header([...lat, ...lat, ...lat, ...lat], 10, 0, -32768); frame(1000, [30, -40, 40, 30, 120, 150, 15, -32768])
+const f = normalizeFrame(store.get("k1000"))
+console.log(JSON.stringify({ speed: f.points.map(p => +p.v.toFixed(6)), gust: f.points.map(p => p.g),
+                             u: f.vector.u.map(p => p.v), v: f.vector.v.map(p => p.v), spread: f.vector.spread }))""")
+        assert out == {"speed": [5.0, 5.0], "gust": [12.0, 15.0], "u": [3.0, -4.0], "v": [4.0, 3.0], "spread": None}
+
+    def test_a_frame_with_values_is_still_read_as_it_is(self):
+        """(the empty-frame placeholders and anything else that stores `vals` directly)"""
+        out = self._run("""const f = normalizeFrame({ coords: [[0, 0], [1, 1]], vals: [2.5, null], uom: "mph" })
+console.log(JSON.stringify(f.points.map(p => p.v)))""")
+        assert out == [2.5]
+
+    def test_thousands_of_large_frames_fit_in_a_fraction_of_the_memory(self):
+        """2,881 frames of 18,000 x 4 values: what the old arrays of numbers took 1.6+ GB for."""
+        out = self._run("""kind = "vector"
+const N = 18000, F = 2881, lat = []; for (let i = 0; i < N; i++) lat.push([i, i])
+header([...lat, ...lat, ...lat, ...lat], 10, 0, -32768)
+const ints = []; for (let i = 0; i < 4 * N; i++) ints.push((i * 7) % 300)
+const before = process.memoryUsage(); for (let f = 0; f < F; f++) frame(1000 + 300 * f, ints)
+const after = process.memoryUsage(), mb = (a, b, k) => (a[k] - b[k]) / 1048576
+console.log(JSON.stringify({ mb: mb(after, before, "heapUsed") + mb(after, before, "arrayBuffers"), frames: store.size }))""")
+        assert out["frames"] == 2881
+        assert out["mb"] < 600, out                                   # 2 bytes a value: ~400 MB, not 1.6 GB and up
+
+
 class TestLegendIsOnTop:
     """The legend is above everything drawn on the map (pins, their boxes, the cursor box), so nothing covers
     it; the menus, drawing tools and windows that are opened on purpose stay above the legend."""
