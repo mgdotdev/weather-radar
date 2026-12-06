@@ -23,10 +23,12 @@ def _graph_html(url):
     import weather_radar.server.app as app
     q = parse_qs(urlparse(url).query)
     g = lambda k, d: q[k][0] if k in q else d
-    return app.graph(models=g("models", "{}"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
+    page = app.graph(models=g("models", "{}"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
                      dark_mode=g("dark_mode", "true").lower() not in ("false", "0"),
                      dt=int(g("dt", 450)),
                      ha=g("ha", "false").lower() in ("true", "1"))
+    # (a refused URL is a 400 response, not a page string)
+    return page if isinstance(page, str) else page.body.decode()
 
 
 @pytest.fixture(scope="module")

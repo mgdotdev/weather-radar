@@ -1,4 +1,5 @@
 import os
+import re
 import json
 from urllib.parse import quote
 
@@ -37,6 +38,7 @@ HERE = os.path.abspath(os.path.dirname(__file__))
 MAP_HTML = os.path.join(HERE, "map.html")
 GRAPH_HTML = os.path.join(HERE, "graph.html")
 FORECAST_HTML = os.path.join(HERE, "forecast.html")
+LOCATION_HTML = os.path.join(HERE, "location.html")
 HA_PREVIEW_HTML = os.path.join(HERE, "ha_preview.html")
 GRAPH_PREVIEW_HTML = os.path.join(HERE, "graph_preview.html")
 # Shared by both preview pages (frame sizing, outputs, follow sync, paste-a-URL).
@@ -50,6 +52,14 @@ NOT_AUTHORIZED_HTML = os.path.join(HERE, "not_authorized.html")
 LOGIN_HTML = os.path.join(HERE, "login.html")
 
 router = APIRouter()
+
+
+def script_json(value):
+    """A value as a JavaScript literal that is safe to put inside a <script> element: JSON with the characters
+    that could end the element or the string (</script>, <!--, line separators) written as \\u escapes. Anything
+    a request supplies (a place name, a model key) must go into a page this way, never raw."""
+    return (json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
 
 DARK_MODE = """
   <style type="text/css">
@@ -527,14 +537,47 @@ def graph_preview():
     return _render_preview(GRAPH_PREVIEW_HTML, boot)
 
 
+_GRAPH_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_GRAPH_MAX_SERIES = 32
+
+
+def graph_models(raw):
+    """The graph's `models` parameter, checked: a JSON object of {kind: [attribute, ...]} whose names are plain
+    identifiers. Returns the dict, or raises ValueError saying what is wrong. (It used to go into the page's
+    script as it came, so a crafted URL could run script in the page.)"""
+    try:
+        models = json.loads(raw)
+    except (TypeError, ValueError):
+        raise ValueError("models must be JSON, e.g. {\"observation\": [\"temperature\"]}")
+    if not isinstance(models, dict):
+        raise ValueError("models must be a JSON object of {kind: [attribute, ...]}")
+    count = 0
+    for kind, attrs in models.items():
+        if not _GRAPH_NAME.fullmatch(kind):
+            raise ValueError(f"not a model kind: {kind[:64]!r}")
+        if not isinstance(attrs, list) or not all(isinstance(a, str) and _GRAPH_NAME.fullmatch(a) for a in attrs):
+            raise ValueError(f"the attributes of {kind!r} must be a list of names")
+        count += len(attrs)
+    if count > _GRAPH_MAX_SERIES:
+        raise ValueError(f"at most {_GRAPH_MAX_SERIES} series")
+    return models
+
+
 @router.get("/graph/", response_class=HTMLResponse)
 def graph(models: str, lat: float, lon: float, dark_mode: bool = True, dt: int = 450, ha: bool = False):
+    try:
+        checked = graph_models(models)
+    except ValueError as e:
+        from html import escape
+        return HTMLResponse(status_code=400, content=(
+            "<!DOCTYPE html><meta charset='utf-8'><title>Bad graph URL</title>"
+            f"<p style='font-family:sans-serif'>This graph URL can't be shown: {escape(str(e))}.</p>"))
     with open(GRAPH_HTML) as f:
         template = Template(f.read())
     html = template.render({
         "starting_longitude": lon,
         "starting_latitude": lat,
-        "weather_models": models,
+        "weather_models": script_json(checked),
         "dt": dt,
         "dark_mode": DARK_MODE if dark_mode else "",
         "is_ha": "true" if ha else "false"
@@ -543,8 +586,9 @@ def graph(models: str, lat: float, lon: float, dark_mode: bool = True, dt: int =
 
 
 @router.get("/forecast/", response_class=HTMLResponse)
-def forecast(model: str, lat: float, lon: float, days: int = 7, name: str = None):
-    """A standard N-day (default 7) forecast view for one model at a point.
+def forecast(model: str, lat: float, lon: float, days: int = 0, name: str = None):
+    """A daily forecast view for one model at a point: every day the forecast covers (as far as the graph and
+    the map go), or the first `days` of them.
 
     The page fetches the model's hourly series (/api/models/{kind}/params/
     {attribute}) and aggregates it into per-day summaries client-side. `model`
@@ -560,13 +604,30 @@ def forecast(model: str, lat: float, lon: float, days: int = 7, name: str = None
     html = template.render({
         "starting_latitude": lat,
         "starting_longitude": lon,
-        "kind": kind,
-        "attribute": attribute,
+        "kind": script_json(kind),
+        "attribute": script_json(attribute),
         "model_key": model,
-        "label": profile.get("label", model),
+        "label": script_json(profile.get("label", model)),
         "color_ramp": json.dumps(profile["color_ramp"]),
-        "days": max(1, min(int(days), 16)),
-        "location_name": json.dumps(name or ""),
+        "days": max(0, int(days)),                     # 0: all of them
+        "location_name": script_json(name or ""),
     })
     return html
+
+
+@router.get("/location/", response_class=HTMLResponse)
+def location(lat: float, lon: float, name: str = None, tz: str = None, theme: str = "auto"):
+    """Everything about one place on a single page: the weather now, the next two days hour by hour, each day of
+    the forecast, the weather worth knowing about, and the air. The page asks /api/models/outlook for it, in
+    the viewer's time zone (`tz` overrides the browser's), and draws it. `name` titles it (a pin's name);
+    `theme` is light, dark or auto (follow the device)."""
+    with open(LOCATION_HTML) as f:
+        template = Template(f.read())
+    return template.render({
+        "starting_latitude": float(lat),
+        "starting_longitude": float(lon),
+        "location_name": script_json(name or ""),
+        "time_zone": script_json(tz or ""),
+        "theme": script_json(theme if theme in ("light", "dark") else "auto"),
+    })
 

@@ -72,6 +72,14 @@ services:
       # CACHE_DIR / WR_AUTH_DIR / LOG_DIR default to /data in the image; leave
       # them unless you remap the volume below.
 
+    # Open files: each worker memory-maps its decoded forecast frames, and each mapped frame holds a file
+    # descriptor (thousands per worker). The default soft limit (1024) is too few: past it every file open fails.
+    # The server raises its soft limit up to this hard one by itself.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
     volumes:
       # Persist cache + tokens + logs. Replace the host side with your TrueNAS
       # dataset path (e.g. /mnt/pool/apps/weather-radar). Must be writable by

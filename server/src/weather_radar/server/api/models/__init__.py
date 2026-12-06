@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 import json
 import logging
@@ -221,6 +221,18 @@ def _blended_point_series(ensemble, coord, param, dt):
         t = t + timedelta(seconds=step)
         guard += 1
     return {"type": "FeatureCollection", "features": features}
+
+
+@router.get("/outlook", response_class=JSONResponse)
+def outlook(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-180, le=180), tz: str = ""):
+    """Everything about one place, pulled together: conditions now, the hours ahead, each day, the air, and
+    the weather worth knowing about (see weather_radar.lib.outlook for the rules). `tz` is the IANA zone the
+    days are cut in (the viewer's; the data has no per-location zone). Built from the same cached point series
+    the graph and forecast pages read, so the first look at a new point computes them and later ones are
+    quick. Attributes the sources have nothing for are listed in meta.missing."""
+    from weather_radar.lib import outlook as _outlook
+    from weather_radar.server.pointseries import outlook_series
+    return _outlook.build(outlook_series(lat, lon), lat, lon, time.time(), tz)
 
 
 # --- Point summary (/api/models/point) --------------------------------------

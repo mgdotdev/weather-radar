@@ -51,6 +51,7 @@
       <input id="legendSize" type="range" min="0.5" max="3" step="0.05"></label>
     <label class="row"><input id="areaBox" type="checkbox"> Show area box</label>
     <label class="row"><input id="cursorBox" type="checkbox"> Show cursor box</label>
+    <label class="row"><input id="pinCoords" type="checkbox"> Show pin coordinates</label>
     <label class="row"><input id="scaleBar" type="checkbox"> Show scale bar</label>
     <label class="row full"><input id="floatScrubber" type="checkbox"> Floating scrub bar (bottom of the map)</label>
     <label class="row full"><input id="attribution" type="checkbox"> Show map credits (&copy; button; the basemap asks for it)</label>
@@ -90,7 +91,7 @@
   // The state is the map's URL, parsed. `extra` keeps any parameter this page
   // has no control for, so editing never drops it.
   const KNOWN = ["lat", "lon", "width", "height", "dt", "zoom", "speed", "mapLat", "mapLon", "pins", "pinBoxes",
-                 "pinSize", "legendSize", "legendLat", "legendLon", "areaBox", "cursorBox", "scaleBar",
+                 "pinSize", "legendSize", "legendLat", "legendLon", "areaBox", "cursorBox", "pinCoords", "scaleBar",
                  "floatScrubber", "attribution", "locked", "from", "to", "t", "token"]
   const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : null }
   const trim = (n, d) => String(+n.toFixed(d))      // 48.1000 -> "48.1"
@@ -99,7 +100,7 @@
     const d = BOOT.defaults
     return { model: BOOT.defaultModel, lat: d.lat, lon: d.lon, width: d.width, height: d.height,
              dt: d.dt, zoom: null, speed: 1, mapLat: null, mapLon: null, pins: [], pinBoxes: "", pinSize: 1, legendSize: 1,
-             legendLat: null, legendLon: null, areaBox: true, cursorBox: true, scaleBar: true, floatScrubber: false,
+             legendLat: null, legendLon: null, areaBox: true, cursorBox: true, pinCoords: true, scaleBar: true, floatScrubber: false,
              attribution: false, locked: false, from: null, to: null, t: null, extra: {} }
   }
 
@@ -119,6 +120,7 @@
     S.pinBoxes = q.get("pinBoxes") || ""
     S.areaBox = q.get("areaBox") !== "0"
     S.cursorBox = q.get("cursorBox") !== "0"
+    S.pinCoords = q.get("pinCoords") !== "0"
     S.scaleBar = q.get("scaleBar") !== "0"
     S.floatScrubber = q.get("floatScrubber") === "1"
     S.attribution = q.get("attribution") === "1"
@@ -155,6 +157,7 @@
     if (S.legendLon !== null) q.set("legendLon", trim(S.legendLon, 5))
     if (!S.areaBox) q.set("areaBox", "0")
     if (!S.cursorBox) q.set("cursorBox", "0")
+    if (!S.pinCoords) q.set("pinCoords", "0")
     if (!S.scaleBar) q.set("scaleBar", "0")
     if (S.floatScrubber) q.set("floatScrubber", "1")
     if (S.attribution) q.set("attribution", "1")
@@ -186,7 +189,7 @@
     set("pinSize", S.pinSize); set("legendSize", S.legendSize)
     $("pinSizeV").textContent = S.pinSize.toFixed(2) + "×"
     $("legendSizeV").textContent = S.legendSize.toFixed(2) + "×"
-    $("areaBox").checked = S.areaBox; $("cursorBox").checked = S.cursorBox; $("scaleBar").checked = S.scaleBar; $("floatScrubber").checked = S.floatScrubber
+    $("areaBox").checked = S.areaBox; $("cursorBox").checked = S.cursorBox; $("pinCoords").checked = S.pinCoords; $("scaleBar").checked = S.scaleBar; $("floatScrubber").checked = S.floatScrubber
     $("attribution").checked = S.attribution; $("locked").checked = S.locked
     $("extra").value = Object.entries(S.extra).map(([k, v]) => `${k}=${v}`).join("\n")
     renderPins(S, skipFocused)
@@ -237,7 +240,7 @@
     S.model = $("model").value; S.dt = parseInt($("dt").value, 10)
     S.pinBoxes = $("pinBoxes").value.trim()
     S.pinSize = parseFloat($("pinSize").value); S.legendSize = parseFloat($("legendSize").value)
-    S.areaBox = $("areaBox").checked; S.cursorBox = $("cursorBox").checked; S.scaleBar = $("scaleBar").checked; S.floatScrubber = $("floatScrubber").checked
+    S.areaBox = $("areaBox").checked; S.cursorBox = $("cursorBox").checked; S.pinCoords = $("pinCoords").checked; S.scaleBar = $("scaleBar").checked; S.floatScrubber = $("floatScrubber").checked
     S.attribution = $("attribution").checked; S.locked = $("locked").checked
     $("pinSizeV").textContent = S.pinSize.toFixed(2) + "×"
     $("legendSizeV").textContent = S.legendSize.toFixed(2) + "×"
@@ -275,14 +278,14 @@
   WRPreview.start({
     hook: "__haPreview",
     pathRe: /\/map\/models\//,
-    controlIds: [...NUM_FIELDS, "model", "dt", "pinBoxes", "pinSize", "legendSize", "areaBox", "cursorBox", "scaleBar",
+    controlIds: [...NUM_FIELDS, "model", "dt", "pinBoxes", "pinSize", "legendSize", "areaBox", "cursorBox", "pinCoords", "scaleBar",
                  "floatScrubber", "attribution", "locked"],
     defaultState, fromUrl, toRelative, renderControls, readControls, wire,
     // Purely visual settings: applied inside the loaded map in place (no reload, no
     // data fetch). The names are both the URL parameters and the state fields.
     // The view (center and zoom) is live too: the map is moved / zoomed in place.
     live: {
-      keys: ["pinSize", "legendSize", "locked", "cursorBox", "scaleBar", "areaBox", "floatScrubber", "attribution",
+      keys: ["pinSize", "legendSize", "locked", "cursorBox", "pinCoords", "scaleBar", "areaBox", "floatScrubber", "attribution",
              "mapLat", "mapLon", "zoom"],
       apply(win, S, keys) {
         const L = win.WRLive

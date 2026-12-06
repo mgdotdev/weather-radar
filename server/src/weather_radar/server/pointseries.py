@@ -9,8 +9,10 @@ computes the series as before and saves it for the next request (any worker).
 PRE-WARM — the bundle builder calls warm_url() for every watched URL, which
 keeps these series ready for exactly:
   * a watched MAP url:  the points on its map (its ``pins``), for the map's
-    current layer only — what a pin's "graph" / "forecast" buttons open;
-  * a watched GRAPH url: the explicit (models, lat, lon, dt) it names.
+    current layer only — what a pin's graph button opens; and, when the URL is
+    kept hot for EVERY model, each pin's whole location page (OUTLOOK_SOURCES);
+  * a watched GRAPH url: the explicit (models, lat, lon, dt) it names;
+  * a watched LOCATION url (/location/?lat=&lon=): every series its page reads.
 Nothing else is warmed; any other point/attribute is computed on first request
 and cached from then on.
 """
@@ -24,8 +26,8 @@ from weather_radar.lib import seriescache
 
 logger = logging.getLogger(__name__)
 
-# The steps a pin's buttons open: the graph page's default dt, and the forecast
-# page (which sends no dt, i.e. the hourly default).
+# The steps a pin's graph is opened at: the graph page's default dt, and hourly (the step the daily forecast
+# cards, linked from the location page, read).
 GRAPH_DEFAULT_DT = 450
 PIN_STEPS = (GRAPH_DEFAULT_DT, 3600)
 
@@ -92,10 +94,72 @@ def point_series(kind, param, lat, lon, dt):
     return result
 
 
+# --- The location outlook ---------------------------------------------------
+
+# What the location page draws on: outlook attribute -> (kind, series attribute). The wind direction comes
+# from its east and north components (a direction is an angle and can't be blended); precipitation and snow
+# are the cumulative totals, from which the page takes the hours' and days' amounts.
+OUTLOOK_SOURCES = {
+    "temperature": ("observation", "temperature"),
+    "dewpoint": ("observation", "dewpoint"),
+    "apparent-temperature": ("observation", "apparent-temperature"),
+    "relative-humidity": ("observation", "relative-humidity"),
+    "sky-cover": ("observation", "sky-cover"),
+    "wind-speed": ("observation", "wind-speed"),
+    "wind-gust": ("observation", "wind-gust"),
+    "wind-u": ("observation", "wind-u"),
+    "wind-v": ("observation", "wind-v"),
+    "visibility": ("observation", "visibility"),
+    "quantitative-precipitation": ("accumulation", "quantitative-precipitation"),
+    "snowfall-amount": ("accumulation", "snowfall-amount"),
+    "pm25": ("aqi", "pm25"),
+    "ozone": ("aqi", "ozone"),
+}
+OUTLOOK_STEP = 3600
+OUTLOOK_WORKERS = 4
+
+
+def _points(result, attribute):
+    """[(unix_seconds, value)] from a series FeatureCollection (times in epoch milliseconds)."""
+    out = []
+    for f in (result or {}).get("features") or ():
+        p = f.get("properties") or {}
+        if p.get(attribute) is not None and p.get("time") is not None:
+            out.append((p["time"] / 1000.0, p[attribute]))
+    return out
+
+
+def outlook_series(lat, lon, fetch=None):
+    """{attribute: [(unix_seconds, value)]} for every attribute the location page uses, at one point, each
+    from the same cached series the graph and forecast pages read (a file read once it's been computed). An
+    attribute with no data here (the air-quality grid covers less than the weather grid) or that fails is
+    left out, and the outlook says it is missing; one failing never takes the rest down."""
+    from concurrent.futures import ThreadPoolExecutor
+    fetch = fetch or point_series
+
+    def one(item):
+        name, (kind, attribute) = item
+        try:
+            return name, _points(fetch(kind, attribute, lat, lon, OUTLOOK_STEP), attribute)
+        except Exception:
+            logger.warning("outlook: %s unavailable at %s,%s", name, lat, lon, exc_info=True)
+            return name, []
+
+    with ThreadPoolExecutor(max_workers=OUTLOOK_WORKERS) as pool:
+        return {name: pts for name, pts in pool.map(one, OUTLOOK_SOURCES.items()) if pts}
+
+
 # --- Pre-warm ---------------------------------------------------------------
 
-def targets_for_url(url):
-    """[(kind, attribute, lat, lon, dt)] a watched URL asks to keep warm."""
+def location_targets(lat, lon):
+    """[(kind, attribute, lat, lon, dt)]: every series the location page at a point reads."""
+    return [(kind, attr, lat, lon, OUTLOOK_STEP) for kind, attr in OUTLOOK_SOURCES.values()]
+
+
+def targets_for_url(url, all_models=False):
+    """[(kind, attribute, lat, lon, dt)] a watched URL asks to keep warm. `all_models` (the URL is kept hot for
+    every model) adds, for a map, the location page of each of its pins: those read every model anyway, and the
+    builder has just loaded them all for the map's other layers, so warming them adds no grid parse."""
     out = []
     try:
         parsed = urlparse(url)
@@ -116,8 +180,10 @@ def targets_for_url(url):
         if profile is None:
             return out
         kind, attr = profile["kind"], profile["attribute"]
+        attrs = [attr]
         if kind == "vector":
-            kind, attr = "observation", "wind-speed"        # the pin's graph of a wind layer plots the speed
+            # the pin's graph of a wind layer plots the speed, and the gusts while they're shown on the map
+            kind, attrs = "observation", ["wind-speed"] + (["wind-gust"] if q.get("windGusts", [""])[0] == "1" else [])
         for item in (q.get("pins", [""])[0]).split(";"):
             f = item.split(",")
             try:
@@ -128,7 +194,14 @@ def targets_for_url(url):
             # when set (see map.html graphNamespaceParams), else the graph page's default.
             graph_dt = int(_graph_dt(q) or GRAPH_DEFAULT_DT)
             for dt in (graph_dt,) + tuple(s for s in PIN_STEPS if s != GRAPH_DEFAULT_DT):
-                out.append((kind, attr, lat, lon, dt))
+                for attr in attrs:
+                    out.append((kind, attr, lat, lon, dt))
+            if all_models:
+                out.extend(location_targets(lat, lon))            # the pin's location button
+    elif parts == ["location"]:
+        lat, lon = num("lat"), num("lon")
+        if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
+            out.extend(location_targets(lat, lon))
     elif parts == ["graph"]:
         lat, lon = num("lat"), num("lon")
         try:
@@ -172,10 +245,10 @@ def warm(kind, param, lat, lon, dt):
     return "built"
 
 
-def warm_url(url):
-    """Pre-warm everything a watched URL implies. Returns {status: count}."""
+def warm_url(url, all_models=False):
+    """Pre-warm everything a watched URL implies (see targets_for_url). Returns {status: count}."""
     counts = {}
-    for kind, attr, lat, lon, dt in targets_for_url(url):
+    for kind, attr, lat, lon, dt in targets_for_url(url, all_models):
         try:
             status = warm(kind, attr, lat, lon, dt)
         except Exception:

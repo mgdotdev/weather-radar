@@ -153,6 +153,8 @@ def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
     few frames were computed to be worth a file, or on any error."""
     if token is None or len(items) < bundlestore.MIN_LAYER_FRAMES:
         return False
+    if _missing_hours(model, kind):
+        return False
     try:
         scale, offset = framing.choose_scale(uom)
         header = {
@@ -183,6 +185,22 @@ def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
 
 
 # --- Building (background builder) ------------------------------------------
+
+def _missing_hours(model, kind):
+    """True if the NBM data behind (model, kind) was loaded with some forecast hours missing for now (a failed
+    download, retried within a minute; see nbm.incomplete). Frames from it are not stored: they would cover a short
+    window but carry the current data token, so they'd be served as up to date until the next forecast cycle."""
+    if kind == "aqi":
+        return False
+    try:
+        from weather_radar.lib import nbm
+        if nbm.incomplete(model):
+            logger.warning("not storing frames for %s: its forecast hours aren't all loaded yet (retried soon)", model)
+            return True
+    except Exception:
+        pass
+    return False
+
 
 def _build_bundle_aqi(model, lat, lon, width, height, kind, dt):
     """Produce (header, frame_iterator) for an AQI bundle — the frames come
@@ -296,6 +314,8 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
     if not models:
         return None
 
+    if _missing_hours(model, kind):
+        return None                     # (the builder tries again on its next pass, by when they are back)
     # Version token read AFTER the models exist (so it describes the data they
     # were fit from).
     token = _source_token(model, kind)
@@ -588,7 +608,8 @@ _hotcache_down = set()          # non-empty while the last pass found the hot ca
 
 
 def _keep_hot(url):
-    """Build/refresh one map URL's bundle and warm the point series of its pins (a graph URL: its series)."""
+    """Build/refresh one map URL's bundle and warm the point series of its pins (a graph URL: its series; a
+    location URL: its page's)."""
     try:
         build_for_url(url)
     except Exception:
@@ -623,11 +644,17 @@ def _build_pass():
     # holds up refreshing the models that are actually open.
     for url in urls:
         _keep_hot(url)
-    # Then, for the URLs kept hot for every model, every other model of the legend's dropdown.
+    # Then, for the URLs kept hot for every model, every other model of the legend's dropdown, and (once those
+    # grids are loaded) each pin's location page, which reads them all.
     for url in urls:
         if url in every:
             for other in _other_model_urls(url):
                 _keep_hot(other)
+            try:
+                from weather_radar.server import pointseries
+                pointseries.warm_url(url, True)
+            except Exception:
+                logger.warning("location pre-warm failed for %s", url, exc_info=True)
 
 
 def _run():

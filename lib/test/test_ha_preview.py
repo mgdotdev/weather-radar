@@ -130,20 +130,20 @@ class TestControls:
         pg.evaluate("""() => { for (const [id, v] of [['pinSize', 1.5], ['legendSize', 0.75]]) {
             const el = document.getElementById(id); el.value = v
             el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})) } }""")
-        pg.uncheck("#areaBox"); pg.uncheck("#cursorBox"); pg.check("#locked"); pg.check("#floatScrubber"); pg.check("#attribution")
-        _wait_src(pg, "src.includes('locked=1') && src.includes('legendSize') && src.includes('floatScrubber') && src.includes('attribution=1')")
+        pg.uncheck("#areaBox"); pg.uncheck("#cursorBox"); pg.uncheck("#pinCoords"); pg.check("#locked"); pg.check("#floatScrubber"); pg.check("#attribution")
+        _wait_src(pg, "src.includes('locked=1') && src.includes('legendSize') && src.includes('floatScrubber') && src.includes('attribution=1') && src.includes('pinCoords=0')")
         path, q = _src_params(pg)
         assert path == "/map/models/air-quality-pm25/"
         assert (q["dt"], q["pinSize"], q["legendSize"]) == ("900", "1.5", "0.75")
-        assert (q["areaBox"], q["cursorBox"], q["locked"], q["floatScrubber"]) == ("0", "0", "1", "1")
-        pg.check("#areaBox"); pg.check("#cursorBox"); pg.uncheck("#locked"); pg.uncheck("#floatScrubber"); pg.uncheck("#attribution")
+        assert (q["areaBox"], q["cursorBox"], q["pinCoords"], q["locked"], q["floatScrubber"]) == ("0", "0", "0", "1", "1")
+        pg.check("#areaBox"); pg.check("#cursorBox"); pg.check("#pinCoords"); pg.uncheck("#locked"); pg.uncheck("#floatScrubber"); pg.uncheck("#attribution")
         pg.evaluate("""() => { const el = document.getElementById('pinSize'); el.value = 1
             el.dispatchEvent(new Event('change', {bubbles: true})) }""")
         # wait for the WHOLE end state: with live apply each setting lands on its own
-        _wait_src(pg, "!['areaBox', 'cursorBox', 'locked', 'pinSize', 'floatScrubber', 'attribution']"
+        _wait_src(pg, "!['areaBox', 'cursorBox', 'pinCoords', 'locked', 'pinSize', 'floatScrubber', 'attribution']"
                       ".some(k => new URL(src, location.origin).searchParams.has(k))")
         q = _src_params(pg)[1]
-        assert not ({"areaBox", "cursorBox", "locked", "pinSize", "floatScrubber", "attribution"} & set(q))   # back to defaults: omitted
+        assert not ({"areaBox", "cursorBox", "pinCoords", "locked", "pinSize", "floatScrubber", "attribution"} & set(q))   # back to defaults: omitted
         assert errors == []
 
     def test_compact_preset(self, pv):
@@ -542,6 +542,8 @@ class TestLiveApply:
     @pytest.mark.parametrize("control,action,check_js", [
         ("locked", "check", "document.getElementById('lockLayout').checked === true"),
         ("cursorBox", "uncheck", "document.getElementById('showCursorBox').checked === false"),
+        ("pinCoords", "uncheck", "document.getElementById('showPinCoords').checked === false && "
+                                  "![...document.querySelectorAll('#pins span')].some(e => /\\\\d+\\\\.\\\\d{4}, /.test(e.innerText))"),
         ("areaBox", "uncheck", "document.getElementById('showAreaBox').checked === false"),
         ("floatScrubber", "check", "!!document.getElementById('timeScrubber').closest('#scrubberFloatBar')"),
         ("attribution", "check", "!!document.querySelector('.maplibregl-ctrl-attrib')"),

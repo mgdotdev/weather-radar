@@ -219,6 +219,13 @@
           </label>
           <label style="display:flex; align-items:center; margin-top:8px;
               font-size:11px; color:#555; cursor:pointer;">
+            <span>Show pin coordinates</span>
+            <input type="checkbox" id="showPinCoords" checked
+              title="Show each pin's latitude and longitude in its box"
+              style="cursor:pointer; margin:0 0 0 auto; width:22px; height:22px;">
+          </label>
+          <label style="display:flex; align-items:center; margin-top:8px;
+              font-size:11px; color:#555; cursor:pointer;">
             <span>Floating scrub bar</span>
             <input type="checkbox" id="floatScrubber"
               style="cursor:pointer; margin:0 0 0 auto; width:22px; height:22px;">
@@ -311,7 +318,7 @@
       <div id="ctxDropPin" style="padding: 8px 12px; cursor: pointer; border-top: 1px solid #eee;">Drop pin here</div>
       <div id="ctxDropPinAddr" style="padding: 8px 12px; cursor: pointer; border-top: 1px solid #eee;">Drop pin by address…</div>
       <div id="ctxSeeGraph" style="padding: 8px 12px; cursor: pointer; border-top: 1px solid #eee;">See graph</div>
-      <div id="ctxForecast" style="padding: 8px 12px; cursor: pointer; border-top: 1px solid #eee;">7-day forecast</div>
+      <div id="ctxLocation" style="padding: 8px 12px; cursor: pointer; border-top: 1px solid #eee;">Location overview</div>
       <div id="ctxHotCache" style="padding: 8px 12px; cursor: pointer; border-top: 1px solid #eee;">Add to Hot Cache</div>
       <div id="ctxCoords" style="padding: 6px 12px; font-size: 11px;
         color: #666; border-top: 1px solid #eee;"></div>
@@ -534,7 +541,7 @@
       const u = new URL(`/map/models/${encodeURIComponent(newModel)}/`, window.location.origin)
       for (const k of ["lat", "lon", "width", "height", "dt", "zoom", "speed",
                        "mapLat", "mapLon", "from", "to", "t", "pins", "pinBoxes", "pinSize",
-                       "legendSize", "legendLat", "legendLon", "areaBox", "cursorBox", "scaleBar", "floatScrubber", "attribution", "locked",
+                       "legendSize", "legendLat", "legendLon", "areaBox", "cursorBox", "pinCoords", "scaleBar", "floatScrubber", "attribution", "locked",
                        "windLength", "windHead", "windPause", "windSpeed", "windGusts"]) {
         const v = new URL(window.location.href).searchParams.get(k)
         if (v !== null) u.searchParams.set(k, v)
@@ -1255,12 +1262,24 @@
     }
     // The value text a pin or the cursor box shows at a place. On the wind layer that is the wind and,
     // where the data has them, the gusts ("wind: 12mph" / "gusts: 21mph"); elsewhere "<layer>: <value>".
+    // Where a wind comes FROM, on the 16-point compass (the weather convention: a "NNE wind" blows from the NNE),
+    // from its east and north components; "" for a calm wind (no direction to speak of).
+    const COMPASS16 = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+    function windFrom(east, north) {
+      if (!Number.isFinite(east) || !Number.isFinite(north) || Math.round(Math.hypot(east, north)) === 0) return ""
+      const from = (Math.atan2(east, north) * 180 / Math.PI + 180 + 360) % 360     // the bearing it blows from
+      return COMPASS16[Math.round(from / 22.5) % 16]
+    }
+    window.__windFrom = windFrom                                        // (for tests)
+
     function readoutHtml(plon, plat) {
       const p = nearestPoint(plon, plat)
       if (kind === "vector") {
-        // "Wind: 5mph" / "Gusts: 10mph (40%)": the wind, the gust, and the chance of a real gust there
+        // "Wind: 5mph NNE" / "Gusts: 10mph (40%)": the wind and where it comes from, the gust, and the chance of
+        // a real gust there
         const mph = (x) => (x === null || x === undefined || !Number.isFinite(x)) ? "—" : `${Math.round(x)}${latestUnits || "mph"}`
-        const lines = [`Wind: ${mph(p ? p.v : null)}`]
+        const dir = p ? windFrom(p.u, p.n) : ""
+        const lines = [`Wind: ${mph(p ? p.v : null)}${dir ? " " + dir : ""}`]
         if (!p || p.g !== null && p.g !== undefined) {
           const chance = p ? gustChanceFrom(p.v, p.g, p.sd) : NaN
           lines.push(`Gusts: ${mph(p ? p.g : null)}${Number.isFinite(chance) ? ` (${Math.round(chance * 100)}%)` : ""}`)
@@ -1328,6 +1347,24 @@
       history.replaceState(null, "", u.toString())
       refreshCursorBox()
     }
+
+    // Whether a pin's box shows its coordinates (under the value). Every layer, every pin.
+    // Persisted in the URL (`pinCoords=0` to hide; shown by default).
+    let showPinCoords =
+      new URL(window.location.href).searchParams.get("pinCoords") !== "0"
+    // Assigned inside map.on("load") (where the pins live), like refreshCursorBox.
+    let refreshPinBoxes = () => {}
+    function setShowPinCoords(on) {
+      showPinCoords = !!on
+      const u = new URL(window.location.href)
+      if (showPinCoords) u.searchParams.delete("pinCoords")
+      else u.searchParams.set("pinCoords", "0")
+      history.replaceState(null, "", u.toString())
+      refreshPinBoxes()
+    }
+    // A pin box's text: the value, then (if shown) its coordinates.
+    const pinBoxHtml = (value, lat, lon) =>
+      showPinCoords ? `${value}<br>${lat.toFixed(4)}, ${lon.toFixed(4)}` : value
 
     // Whether the scrub bar floats at the bottom of the map instead of sitting in
     // the legend. Persisted in the URL (`floatScrubber=1`; docked by default).
@@ -1826,8 +1863,7 @@
         // longer value won't resize it (the line just wraps/overflows within).
         const infoText = document.createElement("span")
         infoText.style.cssText = "display:block;"
-        const coordStr = `${plat.toFixed(4)}, ${plon.toFixed(4)}`
-        infoText.innerHTML = `${readoutHtml(NaN, NaN)}<br>${coordStr}`
+        infoText.innerHTML = pinBoxHtml(readoutHtml(NaN, NaN), plat, plon)
         // Graph button: pinned (absolute) to the bottom-right corner of the
         // box, squared to the corner. The box's right/bottom padding keeps the
         // text from clipping under it.
@@ -1839,10 +1875,11 @@
           "opacity:0.75; user-select:none; transition:opacity 0.12s, transform 0.12s;"
         graphBtn.addEventListener("mouseenter", () => { graphBtn.style.opacity = "1"; graphBtn.style.transform = "scale(1.18)" })
         graphBtn.addEventListener("mouseleave", () => { graphBtn.style.opacity = "0.75"; graphBtn.style.transform = "" })
-        // 7-day forecast button: pinned bottom-right, just LEFT of the graph.
+        // Location button (everything about the spot: now, hours, days, notable weather, air): pinned
+        // bottom-right, just LEFT of the graph.
         const fcBtn = document.createElement("span")
         fcBtn.textContent = "\u{1F324}\u{FE0F}"
-        fcBtn.title = "Open 7-day forecast for this point"
+        fcBtn.title = "Open the location overview for this point"
         fcBtn.style.cssText = "position:absolute; right:26px; bottom:6px;" +
           "cursor:pointer; line-height:1; font-size:12px;" +
           "opacity:0.75; user-select:none; transition:opacity 0.12s, transform 0.12s;"
@@ -2025,7 +2062,7 @@
         })
         fcBtn.addEventListener("click", (ev) => {
           ev.stopPropagation()
-          openForecastAt(pin.lat, pin.lon, pin.name, { modal: true })
+          openLocationAt(pin.lat, pin.lon, pin.name, { modal: true })
         })
 
         pinsContainer.appendChild(marker)
@@ -2047,6 +2084,7 @@
       // combined here, scaling from its anchored corner (transform-origin set
       // in addPin).
       const INFO_DX = 14, INFO_DY = -14
+      refreshPinBoxes = () => refreshPins()
       function refreshPins() {
         const rect = mapContainer.getBoundingClientRect()
         for (const p of pins) {
@@ -2055,7 +2093,7 @@
           p.marker.style.left = x + "px"
           p.marker.style.top = y + "px"
 
-          p.infoText.innerHTML = `${readoutHtml(p.lon, p.lat)}<br>${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}`
+          p.infoText.innerHTML = pinBoxHtml(readoutHtml(p.lon, p.lat), p.lat, p.lon)
           // Box offset: either the user's dragged offset or the default
           // upper-right placement, both scaled with pinSize so the gap keeps
           // clearing the (larger) marker as the pin grows.
@@ -2465,8 +2503,9 @@
       // over the map). `opts.name` (a pin's name) becomes the graph's editable title; the
       // map's `graph.*` parameters (see graphNamespaceParams) customize every graph.
       function openGraphAt(glat, glon, opts) {
-        // (A wind layer is two components; its graph is of the wind SPEED.)
-        const models = JSON.stringify(kind === "vector" ? { observation: ["wind-speed"] } : { [kind]: [model] })
+        // (A wind layer is two components; its graph is of the wind SPEED, and of the gusts while they're shown.)
+        const models = JSON.stringify(kind === "vector"
+          ? { observation: windGusts ? ["wind-speed", "wind-gust"] : ["wind-speed"] } : { [kind]: [model] })
         const u = new URL("/graph/", window.location.origin)
         u.searchParams.set("models", models)
         u.searchParams.set("lat", glat.toFixed(6))
@@ -2483,24 +2522,21 @@
         openGraphAt(menuLngLat.lat, menuLngLat.lng)
         hideMenu()
       })
-      // Open the standard 7-day forecast for a location (a new tab, or `opts.modal`: a
-      // window over the map). Uses the dropdown model key (currentModel) so the forecast
-      // page can look up the model's profile; `name` optionally labels the location (a
-      // pin name).
-      function openForecastAt(glat, glon, name, opts) {
-        const u = new URL("/forecast/", window.location.origin)
-        u.searchParams.set("model", currentModel)
+      // Open the location overview (everything about the spot) for a point: a new tab, or (`opts.modal`) a
+      // window over the map, as a pin's button does so a dashboard card keeps its place.
+      function openLocationAt(glat, glon, name, opts) {
+        const u = new URL("/location/", window.location.origin)
         u.searchParams.set("lat", glat.toFixed(6))
         u.searchParams.set("lon", glon.toFixed(6))
         if (name) u.searchParams.set("name", name)
         if (window.WR_TOKEN) u.searchParams.set("token", window.WR_TOKEN)
         if (new URL(window.location.href).searchParams.get("fixture") === "1") u.searchParams.set("fixture", "1")
-        if (opts && opts.modal) openPageModal(u.toString(), name ? "Forecast — " + name : "Forecast")
+        if (opts && opts.modal) openPageModal(u.toString(), name ? "Location — " + name : "Location")
         else window.open(u.toString(), "_blank")
       }
-      document.getElementById("ctxForecast").addEventListener("click", () => {
+      document.getElementById("ctxLocation").addEventListener("click", () => {
         if (!menuLngLat) return
-        openForecastAt(menuLngLat.lat, menuLngLat.lng)
+        openLocationAt(menuLngLat.lat, menuLngLat.lng)
         hideMenu()
       })
       // "Add to Hot Cache": register the CURRENT VIEW's map URL with the
@@ -2776,7 +2812,7 @@
           const u = new URL(`/map/models/${encodeURIComponent(newModel)}/`, window.location.origin)
           for (const k of ["lat", "lon", "width", "height", "dt", "zoom", "speed",
                            "mapLat", "mapLon", "pins", "pinBoxes", "pinSize", "legendSize", "windLength", "windHead", "windPause", "windSpeed", "windGusts",
-                           "legendLat", "legendLon", "areaBox", "cursorBox", "scaleBar", "floatScrubber", "attribution", "locked"]) {
+                           "legendLat", "legendLon", "areaBox", "cursorBox", "pinCoords", "scaleBar", "floatScrubber", "attribution", "locked"]) {
             const v = new URL(window.location.href).searchParams.get(k)
             if (v !== null) u.searchParams.set(k, v)
           }
@@ -3666,7 +3702,7 @@
             const g = k === 4 ? data.vals[2 * n + i] : null, sd = k === 4 ? data.vals[3 * n + i] : null
             if (!Number.isFinite(u) || !Number.isFinite(v)) continue
             const c = co[i]
-            pts.push({ lon: c[0], lat: c[1], v: Math.hypot(u, v), g: Number.isFinite(g) ? g : null, sd: Number.isFinite(sd) ? sd : null })
+            pts.push({ lon: c[0], lat: c[1], v: Math.hypot(u, v), u, n: v, g: Number.isFinite(g) ? g : null, sd: Number.isFinite(sd) ? sd : null })
             us.push({ lon: c[0], lat: c[1], v: u })
             vs.push({ lon: c[0], lat: c[1], v: v })
             if (Number.isFinite(g) && Number.isFinite(sd)) { gs.push({ lon: c[0], lat: c[1], v: g }); sds.push({ lon: c[0], lat: c[1], v: sd }) }
@@ -4668,6 +4704,7 @@
         legendSize: (v) => setLegendSize(v),
         locked: (on) => { checkbox("lockLayout", on); setLockLayout(on) },
         cursorBox: (on) => { checkbox("showCursorBox", on); setShowCursorBox(on) },
+        pinCoords: (on) => { checkbox("showPinCoords", on); setShowPinCoords(on) },
         areaBox: (on) => { checkbox("showAreaBox", on); setShowAreaBox(on) },
         floatScrubber: (on) => { checkbox("floatScrubber", on); setFloatScrubber(on) },
         attribution: (on) => { checkbox("showAttribution", on); setShowAttribution(on) },
@@ -4802,6 +4839,18 @@
         cb.addEventListener("change", (e) => {
           e.stopPropagation()
           setShowCursorBox(cb.checked)
+        })
+      })()
+
+      // "Show pin coordinates" checkbox (persisted via ?pinCoords=0).
+      ;(function setupPinCoordsToggle() {
+        const cb = document.getElementById("showPinCoords")
+        if (!cb) return
+        cb.checked = showPinCoords
+        cb.addEventListener("pointerdown", (e) => e.stopPropagation())
+        cb.addEventListener("change", (e) => {
+          e.stopPropagation()
+          setShowPinCoords(cb.checked)
         })
       })()
 

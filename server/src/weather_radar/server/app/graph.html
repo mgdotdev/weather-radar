@@ -438,7 +438,7 @@
     for (let model of Object.keys(models)) {
       let params = models[model]
       for (let param of params) {
-        let url = `/api/models/${model}/params/${param}`
+        let url = `/api/models/${encodeURIComponent(model)}/params/${encodeURIComponent(param)}`
         let query = `?lat=${lat}&lon=${lon}&dt=${dt}`
         let res = await fetch(url+query).then(res => res.json())
         // No data for this point/parameter (e.g. outside the grid): skip the

@@ -148,10 +148,26 @@ survive a reload and a model switch, and invalid values are ignored. On
 `/ha-preview/` they have their own fields: typing a center moves the map in
 place, and panning inside the preview fills them in.
 
-A pin box's graph (📈) and forecast (🌤️) buttons open those pages in a window over
+**Location overview** (`/location/?lat=…&lon=…`, a pin box's 🌤️ button, or right-click the map > "Location overview"; optional
+`name=` titles it, `tz=` sets the time zone the days are cut in (default: your browser's), `theme=light|dark`
+(default follows the device)) pulls everything about one spot onto one page: the weather now, the next 48 hours
+hour by hour, charts of temperature, precipitation, wind and air quality, a card per day (high and low, rain
+and snow, wind, sunrise and sunset), and a "worth knowing" list. Each item in that list is worked out from the
+forecast numbers by plain rules (feels-like of 95°F or more or 0°F or less, freezing, gusts of 40 mph or more,
+a storm's total rain or snow, visibility under a mile, AQI over 100, a 20°F change in the daily high), so it
+says what the numbers say; NBM here has no chance-of-precipitation or thunderstorm data, so none is claimed.
+It isn't an official forecast. The data is `/api/models/outlook?lat=…&lon=…&tz=…`. Watching
+`/location/?lat=…&lon=…` (add it on the admin hot-cache page) keeps all 14 series the page reads computed as each
+forecast cycle lands. A map kept hot for **every model** also keeps each of its pins' location pages warm (those grids are
+loaded for the other layers anyway); a map watched for its own layer only warms its pins' graphs. The old daily
+cards page is still served at `/forecast/?model=…&lat=…&lon=…`, but nothing links to it.
+
+A pin box's graph (📈) and location (🌤️) buttons open those pages in a window over
 the map instead of leaving it, so a dashboard card keeps its place: close it with ✕,
 Escape or a click outside. The window's "New tab" link opens the page the old way, and
-the right-click menu's "See graph" / "Forecast" still open a new tab.
+the right-click menu's "See graph" / "Location overview" still open a new tab. The forecast shows a day
+per card for the whole forecast (NBM's eleven days; add `days=N` to its URL for fewer). Settings >
+"Show pin coordinates" (`pinCoords=0` to hide) drops the latitude/longitude line from every pin box.
 
 Settings for the graphs the map opens go in the map URL under a `graph.` prefix, and
 reach every graph (a pin's 📈 window and the right-click "See graph") as that graph's own
@@ -201,8 +217,10 @@ plus 10 knots (the National Weather Service's definition of a gust) — by NBM's
 the gust and its ensemble spread (the `GUST` record marked "ens std dev"), taken as a normal
 distribution. On a calm day almost no arrows are gust arrows; where it is gusty, most are.
 They fade in and out like the wind arrows, including when the setting is switched. On this
-layer pins and the cursor box read `Wind: 5mph` and `Gusts: 10mph (40%)`, where the
-percentage is that same chance of a real gust at the spot.
+layer pins and the cursor box read `Wind: 5mph NNE` and `Gusts: 10mph (40%)`: the direction is
+where the wind blows from, on the 16-point compass (none for a calm wind), and the percentage is
+that same chance of a real gust at the spot. With "Show gusts" on, a pin's graph plots the gusts
+beside the wind speed.
 
 "Arrow speed" is a multiplier on how far the arrows travel, saved as `windSpeed`. At `1×`
 (the default) an arrow covers exactly the ground its air does in the forecast time shown: in
@@ -229,6 +247,8 @@ Key environment variables (see `.env.example` for the full list):
 | `WR_ADMIN_PASSWORD_HASH` | scrypt hash gating the `/admin` token-management page. |
 | `WR_ADMIN_SECRET` | Stable key signing admin sessions (survives restarts). |
 | `WR_WORKERS` | uvicorn worker count. |
+| `NBM_CYCLE_PENDING_RECHECK_SECONDS` / `NBM_CYCLE_SETTLE_SECONDS` | A new NBM cycle is only used once NOAA has finished uploading it (as many hours, as far out, as the one in use); until then it is looked at every 60 s, and used anyway after 1800 s. |
+| `WR_OPEN_FILES` | Soft open-file limit each process raises itself to, up to the hard limit (default `65536`). Every memory-mapped decoded frame holds a file descriptor, and a worker maps thousands; past the limit every file open fails. If descriptors still run low, frames are read into memory instead of mapped (logged once a minute). `docker-compose.yml` sets `ulimits.nofile` to match. |
 | `WR_DECODED_STORE` | `0` keeps decoded forecast frames (NBM and NAQFC) in each worker's memory (as float32) instead of the shared memory-mapped files below. |
 | `CACHE_DIR` / `WR_AUTH_DIR` / `LOG_DIR` | State locations (default `/data`). |
 

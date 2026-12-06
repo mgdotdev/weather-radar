@@ -20,7 +20,7 @@ pw = pytest.importorskip("playwright.sync_api")
 pytest.importorskip("jinja2")
 pytest.importorskip("fastapi")
 
-from fixture_harness import serve_api, map_html, graph_html, forecast_html   # noqa: E402
+from fixture_harness import serve_api, map_html, graph_html, forecast_html, location_html   # noqa: E402
 
 ORIGIN = "http://localhost:8000"
 LAT, LON, W, H = 48.145506, -116.391332, 201.90, 183.69
@@ -73,6 +73,8 @@ def page(page_html):
                 return route.fulfill(body=graph_html(route.request.url), content_type="text/html; charset=utf-8")
             if path == "/forecast/":
                 return route.fulfill(body=forecast_html(route.request.url), content_type="text/html; charset=utf-8")
+            if path == "/location/":
+                return route.fulfill(body=location_html(route.request.url), content_type="text/html; charset=utf-8")
             return _stub_api(route)
         ctx.route(f"{ORIGIN}/**", handle)
         try:
@@ -178,6 +180,69 @@ class TestRealPage:
         pg.wait_for_timeout(300)
         assert pg.evaluate("getComputedStyle(document.getElementById('cursorReadout')).display") == "block"
         assert "cursorBox" not in pg.url
+        assert errors == []
+
+    # Each pin box's text (the span under its name), every pin.
+    PIN_TEXTS = """() => [...document.querySelectorAll('#pins > div')].filter(d => getComputedStyle(d).width === '190px')
+        .map(d => [...d.querySelectorAll('span')].map(e => e.innerText).filter(t => t && t !== '\u00d7' && !/^\\p{Extended_Pictographic}/u.test(t)))"""
+    COORDS = re.compile(r"-?\d+\.\d{4}, -?\d+\.\d{4}")
+
+    def _pin_texts(self, pg):
+        boxes = pg.evaluate(self.PIN_TEXTS)
+        assert len(boxes) >= 2, boxes
+        return ["\n".join(t) for t in boxes]
+
+    def test_pins_show_their_coordinates_by_default(self, page):
+        pg, errors, _ = page
+        assert pg.is_checked("#showPinCoords")
+        assert all(self.COORDS.search(t) for t in self._pin_texts(pg))
+        assert errors == []
+
+    def test_the_setting_hides_every_pins_coordinates_at_once_and_keeps_the_value(self, page):
+        pg, errors, _ = page
+        before = self._pin_texts(pg)
+        pg.click("#tabSettings")
+        pg.uncheck("#showPinCoords")
+        pg.wait_for_function("(() => { const s = [...document.querySelectorAll('#pins span')].map(e => e.innerText).join(' ')"
+                             "; return !/-?\\d+\\.\\d{4}, -?\\d+\\.\\d{4}/.test(s) })()", timeout=5000)
+        after = self._pin_texts(pg)
+        assert not any(self.COORDS.search(t) for t in after)
+        for b, a in zip(before, after):                                     # the name and the value are still there
+            assert a and b.startswith(a.split("\n")[0])
+            assert re.search(r"\d", a)
+        assert "pinCoords=0" in pg.url
+        pg.check("#showPinCoords")
+        pg.wait_for_function("(() => /-?\\d+\\.\\d{4}, -?\\d+\\.\\d{4}/.test([...document.querySelectorAll('#pins span')].map(e => e.innerText).join(' ')))()",
+                             timeout=5000)
+        assert all(self.COORDS.search(t) for t in self._pin_texts(pg))
+        assert "pinCoords" not in pg.url                                     # on is the default: not written
+        assert errors == []
+
+    def test_a_url_with_the_setting_off_opens_with_no_coordinates(self, page):
+        pg, errors, _ = page
+        pg.goto(pg.url + "&pinCoords=0")
+        pg.wait_for_function("document.querySelectorAll('#pins span').length > 0", timeout=30000)
+        pg.wait_for_timeout(500)
+        assert not pg.is_checked("#showPinCoords")
+        assert not any(self.COORDS.search(t) for t in self._pin_texts(pg))
+        assert errors == []
+
+    def test_it_does_not_hide_the_cursor_boxs_coordinates(self, page):
+        """(the setting is about the pins; the cursor box has its own)"""
+        pg, errors, _ = page
+        pg.click("#tabSettings"); pg.uncheck("#showPinCoords")
+        pg.mouse.move(500, 500); pg.mouse.move(520, 505)
+        pg.wait_for_timeout(300)
+        assert self.COORDS.search(pg.inner_text("#cursorReadout"))
+        assert errors == []
+
+    def test_the_wrlive_hook_switches_it_in_place(self, page):
+        pg, errors, _ = page
+        pg.evaluate("window.WRLive.pinCoords(false)")
+        assert not pg.is_checked("#showPinCoords") and "pinCoords=0" in pg.url
+        assert not any(self.COORDS.search(t) for t in self._pin_texts(pg))
+        pg.evaluate("window.WRLive.pinCoords(true)")
+        assert pg.is_checked("#showPinCoords") and all(self.COORDS.search(t) for t in self._pin_texts(pg))
         assert errors == []
 
     def test_cursor_box_scales_with_pin_size_like_the_pins(self, page):
@@ -480,6 +545,71 @@ const after = process.memoryUsage(), mb = (a, b, k) => (a[k] - b[k]) / 1048576
 console.log(JSON.stringify({ mb: mb(after, before, "heapUsed") + mb(after, before, "arrayBuffers"), frames: store.size }))""")
         assert out["frames"] == 2881
         assert out["mb"] < 600, out                                   # 2 bytes a value: ~400 MB, not 1.6 GB and up
+
+
+class TestForecastCoversTheWholeForecast:
+    """The pin's daily forecast shows every day the data covers (as far as the graph and the map go: NBM's
+    eleven days), not just the first seven."""
+
+    HOURS = 264
+
+    def _open(self, page, query="model=temperature&lat=48.1&lon=-116.4"):
+        import time as _t
+        pg, errors, _ = page
+        t0 = int(_t.time()) // 3600 * 3600
+        feats = [{"type": "Feature", "geometry": {"type": "Point", "coordinates": [-116.4, 48.1]},
+                  "properties": {"time": t0 + h * 3600, "temperature": 30 + 10 * ((h % 24) / 24), "uom": "degF"}}
+                 for h in range(self.HOURS + 1)]
+        body = json.dumps({"type": "FeatureCollection", "features": [
+            {**f, "properties": {**f["properties"], "time": __import__("datetime").datetime.fromtimestamp(
+                f["properties"]["time"], __import__("datetime").timezone.utc).isoformat()}} for f in feats]})
+        pg.context.route(re.compile(r".*/api/models/observation/params/temperature.*"),
+                         lambda r: r.fulfill(body=body, content_type="application/json"))
+        pg.goto(f"{ORIGIN}/forecast/?{query}", wait_until="load")
+        pg.wait_for_selector("#cards .card", timeout=20000)
+        return pg, errors
+
+    def _days(self):
+        """Local days an 11-day hourly series touches (as the page groups them)."""
+        import datetime as _d, time as _t
+        t0 = int(_t.time()) // 3600 * 3600
+        return len({_d.datetime.fromtimestamp(t0 + h * 3600).date() for h in range(self.HOURS + 1)})
+
+    def test_every_day_of_an_eleven_day_forecast_is_shown(self, page):
+        pg, errors = self._open(page)
+        n = pg.locator("#cards .card").count()
+        assert n == self._days() and n >= 11, n
+        assert errors == []
+
+    def test_a_url_can_still_ask_for_fewer_days(self, page):
+        pg, errors = self._open(page, "model=temperature&lat=48.1&lon=-116.4&days=5")
+        assert pg.locator("#cards .card").count() == 5
+        assert errors == []
+
+    def test_the_pins_button_and_the_menu_open_the_location_page_not_the_forecast(self, page):
+        pg, _, _ = page
+        assert pg.query_selector("#ctxForecast") is None and pg.inner_text("#ctxLocation") == "Location overview"
+        titles = pg.evaluate("[...document.querySelectorAll('#pins span[title]')].map(e => e.title)")
+        graphs = titles.count("Open forecast graph for this point")
+        assert graphs >= 2 and titles.count("Open the location overview for this point") == graphs     # one per pin box
+        assert not any("daily forecast" in t or "7-day" in t for t in titles)
+
+
+class TestLocationOverviewMenuEntry:
+    def test_the_right_click_menu_opens_the_location_overview_for_the_spot_clicked(self, page):
+        from urllib.parse import urlparse, parse_qs
+        pg, errors, _ = page
+        pg.mouse.click(700, 450, button="right")
+        pg.wait_for_selector("#ctxLocation", state="visible", timeout=5000)
+        with pg.context.expect_page() as opened:
+            pg.click("#ctxLocation")
+        tab = opened.value
+        u = urlparse(tab.url)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        assert u.path == "/location/" and abs(float(q["lat"]) - LAT) < 2.5 and abs(float(q["lon"]) - LON) < 3.5
+        assert pg.evaluate("getComputedStyle(document.getElementById('contextMenu')).display") == "none"       # the menu closed
+        assert errors == []
+        tab.close()
 
 
 class TestLegendIsOnTop:
@@ -945,7 +1075,7 @@ class TestPinModal:
     """A pin box's graph and forecast buttons show those pages in a window over the map."""
 
     GRAPH_BTN = '#pins span[title^="Open forecast graph"]'
-    FORECAST_BTN = '#pins span[title^="Open 7-day forecast"]'
+    LOCATION_BTN = '#pins span[title^="Open the location overview"]'
 
     def _new_pages(self, pg):
         opened = []
@@ -981,14 +1111,16 @@ class TestPinModal:
         assert len(models) == 1 and [len(v) for v in models.values()] == [1] and all(models.values())   # {kind: [attribute]}
         assert errors == []
 
-    def test_the_forecast_button_opens_a_modal_titled_with_the_pins_name(self, page):
+    def test_the_location_button_opens_a_modal_titled_with_the_pins_name(self, page):
         pg, errors, _ = page
         opened = self._new_pages(pg)
-        self._open(pg, self.FORECAST_BTN)
+        self._open(pg, self.LOCATION_BTN)
         from urllib.parse import urlparse, parse_qs
         u = urlparse(self._frame_url(pg)); q = parse_qs(u.query)
-        assert u.path == "/forecast/" and q["name"][0] and self._label(pg) == f"Forecast — {q['name'][0]}"
-        assert {"model", "lat", "lon"} <= set(q)
+        assert u.path == "/location/" and q["name"][0] and self._label(pg) == f"Location — {q['name'][0]}"
+        assert {"lat", "lon"} <= set(q) and "model" not in q
+        frame = pg.frame_locator("#pageModalFrame")
+        assert frame.locator("#title").inner_text(timeout=30000) == q["name"][0]     # (the page itself loads)
         pg.wait_for_timeout(300)
         assert opened == [] and len(pg.context.pages) == 1
         assert errors == []
@@ -1038,10 +1170,10 @@ class TestPinModal:
         assert pg.frames[-1].evaluate("window.__pwned === undefined")
         assert errors == []
 
-    def test_the_forecast_page_still_gets_the_name_as_before(self, page):
+    def test_the_location_page_gets_the_pins_name(self, page):
         from urllib.parse import urlparse, parse_qs
         pg, _, _ = page
-        self._open(pg, self.FORECAST_BTN, nth=3)
+        self._open(pg, self.LOCATION_BTN, nth=3)
         q = parse_qs(urlparse(self._frame_url(pg)).query)
         assert q["name"] == ["Scotchman's"] and "title" not in q
 
@@ -1057,7 +1189,7 @@ class TestPinModal:
 
     def test_there_is_no_title_bar_and_the_page_fills_the_whole_window(self, page):
         pg, _, _ = page
-        self._open(pg, self.FORECAST_BTN)
+        self._open(pg, self.LOCATION_BTN)
         for gone in ("#pageModalBar", "#pageModalTitle", "#pageModalNewTab"):
             assert pg.query_selector(gone) is None, gone
         r = pg.evaluate("""() => { const b = (id) => { const r = document.getElementById(id).getBoundingClientRect()
@@ -1150,9 +1282,9 @@ class TestPinModal:
         pg, _, _ = page
         self._open(pg, self.GRAPH_BTN)
         first = self._frame_url(pg)
-        self._open(pg, self.FORECAST_BTN, nth=1)
-        assert self._frame_url(pg) != first and "/forecast/" in self._frame_url(pg)
-        assert self._label(pg).startswith("Forecast — ")
+        self._open(pg, self.LOCATION_BTN, nth=1)
+        assert self._frame_url(pg) != first and "/location/" in self._frame_url(pg)
+        assert self._label(pg).startswith("Location — ")
 
     def test_closing_then_reopening_works_repeatedly(self, page):
         pg, errors, _ = page
@@ -1226,7 +1358,7 @@ class TestPinModal:
         self._open(pg, self.GRAPH_BTN)
         assert "modebar" not in self._frame_url(pg)
         pg.keyboard.press("Escape")
-        self._open(pg, self.FORECAST_BTN)
+        self._open(pg, self.LOCATION_BTN)
         assert "modebar" not in self._frame_url(pg)
         pg.keyboard.press("Escape")
         pg.mouse.click(700, 450, button="right")
@@ -1252,7 +1384,7 @@ class TestPinModal:
         pg.goto(f"{ORIGIN}/map/models/{MODEL}/?{QUERY}&token=TESTTOKEN&fixture=1")
         pg.wait_for_selector("#legend", state="visible", timeout=30000)
         pg.wait_for_timeout(2500)
-        self._open(pg, self.FORECAST_BTN)
+        self._open(pg, self.LOCATION_BTN)
         from urllib.parse import urlparse, parse_qs
         q = parse_qs(urlparse(self._frame_url(pg)).query)
         assert q["token"] == ["TESTTOKEN"] and q["fixture"] == ["1"]
@@ -1344,7 +1476,7 @@ class TestGraphNamespace:
     """`graph.<name>=<value>` on the map URL customizes every graph the map opens."""
 
     GRAPH_BTN = '#pins span[title^="Open forecast graph"]'
-    FORECAST_BTN = '#pins span[title^="Open 7-day forecast"]'
+    LOCATION_BTN = '#pins span[title^="Open the location overview"]'
 
     def _load(self, pg, extra):
         pg.goto(f"{ORIGIN}/map/models/{MODEL}/?{QUERY}&{extra}")
@@ -1430,11 +1562,11 @@ class TestGraphNamespace:
             assert stray not in q, stray
         assert set(q) == {"models", "lat", "lon", "title", "titleX"}          # exactly: what the map sets + what was asked for
 
-    def test_the_forecast_page_is_not_affected(self, page):
+    def test_the_location_page_is_not_affected(self, page):
         from urllib.parse import urlparse, parse_qs
         pg, _, _ = page
         self._load(pg, "graph.titleSize=40&graph.dark_mode=false")
-        pg.locator(self.FORECAST_BTN).first.dispatch_event("click")
+        pg.locator(self.LOCATION_BTN).first.dispatch_event("click")
         pg.wait_for_selector("#pageModal.open", timeout=5000)
         q = parse_qs(urlparse(pg.evaluate("document.getElementById('pageModalFrame').getAttribute('src')")).query)
         assert not any(k in q for k in ("titleSize", "dark_mode", "graph.titleSize"))
@@ -2580,7 +2712,7 @@ class TestWindArrows:
         pg = self._open(page[0].context, "&windPause=freeze")
         pg.mouse.move(600, 400); pg.wait_for_timeout(400)
         text = pg.inner_text("#cursorReadout")
-        assert re.search(r"Wind: \d+mph\nGusts: \d+mph \(\d+%\)", text), text
+        assert re.search(r"Wind: \d+mph (?:N|NNE|NE|ENE|E|ESE|SE|SSE|S|SSW|SW|WSW|W|WNW|NW|NNW)\nGusts: \d+mph \(\d+%\)", text), text
         w, g = (int(x) for x in re.findall(r"(\d+)mph", text)[:2])
         assert g >= w                                                                                # (gusts outpace the wind)
         pg.close()
@@ -2593,7 +2725,7 @@ class TestWindArrows:
         for lat, lon in ((48.1, -116.4), (47.8, -116.0)):
             where = f"{lat:.4f}, {lon:.4f}"                                                       # (each box shows its pin's coordinates)
             text = pg.evaluate("(w) => [...document.querySelectorAll('#pins span')].map(e => e.innerText).find(t => t.includes(w))", where)
-            m = re.search(r"Wind: (\d+)mph\nGusts: (\d+)mph \((\d+)%\)", text)
+            m = re.search(r"Wind: (\d+)mph (?:N|NNE|NE|ENE|E|ESE|SE|SSE|S|SSW|SW|WSW|W|WNW|NW|NNW)\nGusts: (\d+)mph \((\d+)%\)", text)
             assert m, text
             pt = pg.evaluate("([lo, la]) => window.__readoutPoint(lo, la)", [lon, lat])              # the data the pin reads
             assert int(m.group(1)) == round(pt["v"]) and int(m.group(2)) == round(pt["g"])
@@ -3023,7 +3155,7 @@ class TestWindLayerInThePage:
     def test_pins_read_the_wind_speed_in_mph(self, page):
         pg = self._open(page[0].context)
         text = pg.inner_text("#pins")
-        assert re.search(r"Wind: \d+mph\nGusts: \d+mph \(\d+%\)", text), text         # the wind, then the gusts and their chance
+        assert re.search(r"Wind: \d+mph (?:N|NNE|NE|ENE|E|ESE|SE|SSE|S|SSW|SW|WSW|W|WNW|NW|NNW)\nGusts: \d+mph \(\d+%\)", text), text         # the wind and its direction, then the gusts
         assert pg.errors == []
         pg.close()
 
@@ -3068,6 +3200,77 @@ class TestWindLayerInThePage:
         models = json.loads(parse_qs(urlparse(src).query)["models"][0])
         assert models == {"observation": ["wind-speed"]}
         pg.close()
+
+    COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+
+    @classmethod
+    def _from(cls, east, north):
+        """Independent reference: the compass point the wind blows FROM."""
+        if round(math.hypot(east, north)) == 0:
+            return ""
+        toward = math.degrees(math.atan2(east, north))                  # bearing it blows TOWARD, 0 = north
+        return cls.COMPASS[int(((toward + 180) % 360) / 22.5 + 0.5) % 16]
+
+    def test_the_direction_is_where_the_wind_comes_from_on_sixteen_points(self, page):
+        pg = self._open(page[0].context, extra="&windPause=freeze")
+        cases = []
+        for i, name in enumerate(self.COMPASS):
+            frm = math.radians(i * 22.5)                                  # from this bearing ...
+            cases.append((name, -10 * math.sin(frm), -10 * math.cos(frm)))  # ... blowing toward the opposite one
+        got = pg.evaluate("(cs) => cs.map(([_, e, n]) => window.__windFrom(e, n))", cases)
+        assert got == [c[0] for c in cases]
+        # a wind from the north blows south; one from the west blows east
+        assert pg.evaluate("[window.__windFrom(0, -8), window.__windFrom(8, 0), window.__windFrom(0, 8), window.__windFrom(-8, 0)]") == ["N", "W", "S", "E"]
+        # either side of a boundary between two points (11.25 deg is half-way from N to NNE)
+        b = lambda d: [-10 * math.sin(math.radians(d)), -10 * math.cos(math.radians(d))]
+        assert pg.evaluate("([a, c]) => [window.__windFrom(...a), window.__windFrom(...c)]", [b(11.0), b(11.5)]) == ["N", "NNE"]
+        assert pg.evaluate("([a, c]) => [window.__windFrom(...a), window.__windFrom(...c)]", [b(348.5), b(349.0)]) == ["NNW", "N"]
+        # calm, and missing data: no direction
+        assert pg.evaluate("[window.__windFrom(0.2, -0.2), window.__windFrom(NaN, 3), window.__windFrom(null, 3)]") == ["", "", ""]
+        pg.close()
+
+    def test_each_pin_reads_the_direction_of_the_wind_at_its_spot(self, page):
+        pg = self._open(page[0].context, extra="&windPause=freeze")
+        _click(pg, "playPause")                                             # (hold the frame: what the pins read stays put)
+        pg.wait_for_timeout(800)
+        seen = set()
+        for lat, lon in ((48.1, -116.4), (47.8, -116.0)):                   # the class's two pins
+            p = pg.evaluate("([lo, la]) => window.__readoutPoint(lo, la)", [lon, lat])
+            want = self._from(p["u"], p["n"])
+            assert want, p
+            text = pg.evaluate("(w) => [...document.querySelectorAll('#pins span')].map(e => e.innerText).find(t => t.includes(w))",
+                               f"{lat:.4f}, {lon:.4f}")
+            m = re.search(r"Wind: (\d+)mph (\S+)\n", text)
+            assert m and m.group(2) == want, (text, want, p)
+            assert int(m.group(1)) == round(math.hypot(p["u"], p["n"]))  # (and its speed is the same wind's)
+            seen.add(want)
+        pg.close()
+
+    def _graph_models(self, pg):
+        pg.locator('#pins span[title^="Open forecast graph"]').first.dispatch_event("click")
+        pg.wait_for_selector("#pageModal.open", timeout=5000)
+        src = pg.evaluate("document.getElementById('pageModalFrame').src")
+        from urllib.parse import urlparse, parse_qs
+        return json.loads(parse_qs(urlparse(src).query)["models"][0])
+
+    def test_with_gusts_shown_a_pins_graph_has_the_gusts_too(self, page):
+        pg = self._open(page[0].context, extra="&windGusts=1")
+        assert self._graph_models(pg) == {"observation": ["wind-speed", "wind-gust"]}
+        pg.close()
+
+    def test_turning_gusts_on_after_opening_adds_them_to_the_next_graph(self, page):
+        pg = self._open(page[0].context)
+        pg.click("#tabSettings"); pg.check("#windGusts")
+        assert self._graph_models(pg) == {"observation": ["wind-speed", "wind-gust"]}
+        pg.close()
+
+    def test_the_watched_url_of_a_wind_map_with_gusts_pre_warms_the_gust_graphs_too(self):
+        from weather_radar.server import pointseries
+        url = f"{ORIGIN}/map/models/wind/?lat={LAT}&lon={LON}&width={W}&height={H}&dt=3600&windGusts=1{self.PINS}"
+        targets = pointseries.targets_for_url(url)
+        assert {(k, a) for k, a, *_ in targets} == {("observation", "wind-speed"), ("observation", "wind-gust")}
+        steps = lambda attr: sorted(dt for k, a, _la, _lo, dt in targets if a == attr)
+        assert steps("wind-gust") == steps("wind-speed")                    # (at every step the speed is warmed at)
 
     def test_a_pins_forecast_is_of_the_wind_speed(self):
         html = forecast_html("http://h/forecast/?model=wind&lat=48.1&lon=-116.4")

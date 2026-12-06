@@ -49,9 +49,11 @@ def graph_html(url):
     """What the real /graph/ route serves for this URL."""
     import weather_radar.server.app as app
     g = _query(url)
-    return app.graph(models=g("models", "{}"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
+    page = app.graph(models=g("models", "{}"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
                      dark_mode=g("dark_mode", "true").lower() not in ("false", "0"), dt=int(g("dt", 450)),
                      ha=g("ha", "false").lower() in ("true", "1"))
+    # (a refused URL is a 400 response, not a page string)
+    return page if isinstance(page, str) else page.body.decode()
 
 
 def forecast_html(url):
@@ -59,4 +61,12 @@ def forecast_html(url):
     import weather_radar.server.app as app
     g = _query(url)
     return app.forecast(model=g("model", "temperature"), lat=float(g("lat", 0)), lon=float(g("lon", 0)),
-                        days=int(g("days", 7)), name=g("name"))
+                        days=int(g("days", 0)), name=g("name"))
+
+
+def location_html(url):
+    """What the real /location/ route serves for this URL."""
+    import weather_radar.server.app as app
+    g = _query(url)
+    return app.location(lat=float(g("lat", 0)), lon=float(g("lon", 0)), name=g("name"), tz=g("tz"),
+                        theme=g("theme", "auto"))

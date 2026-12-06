@@ -185,6 +185,27 @@ def _graph_series(kind, param, q):
     return _json({"type": "FeatureCollection", "features": feats})
 
 
+_OUTLOOK_ATTRIBUTES = ("temperature", "dewpoint", "apparent-temperature", "relative-humidity", "sky-cover",
+                       "wind-speed", "wind-gust", "visibility", "quantitative-precipitation", "snowfall-amount",
+                       "pm25", "ozone")
+
+
+def _outlook(query):
+    """The location page's outlook, built by the REAL builder from sample series (so the page is exercised
+    the way it will be fed, with sample weather instead of NBM)."""
+    from weather_radar.lib import outlook
+    start, end = _window()
+    lat, lon = _num(query, "lat", 0), _num(query, "lon", 0)
+    times = range(start, end + 1, 3600)
+    series = {}
+    for name in _OUTLOOK_ATTRIBUTES:
+        spec = _spec(name)
+        series[name] = [(t, _value(spec, lat, lon, t, start)) for t in times]
+    series["wind-u"] = [(t, _wind(lat, lon, t, start)[0]) for t in times]
+    series["wind-v"] = [(t, _wind(lat, lon, t, start)[1]) for t in times]
+    return _json(outlook.build(series, lat, lon, time.time(), query.get("tz") or None))
+
+
 def respond(path, query):
     """Sample-data answer for an API request, as (status, headers, body, media_type);
     None when the path isn't one the pages use for data (so it falls through to
@@ -203,6 +224,8 @@ def respond(path, query):
         return _range(rest[0], query.get("kind"), query)
     if len(rest) == 4 and rest[1:3] == ["type", "series"] and rest[3] == "stream":
         return _stream(rest[0], query.get("kind"), query)
+    if rest == ["outlook"]:
+        return _outlook(query)
     if len(rest) == 3 and rest[1] == "params":
         return _graph_series(rest[0], rest[2], query)
     return None

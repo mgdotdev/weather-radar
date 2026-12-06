@@ -8,3 +8,5 @@ hupper
 # ("get_logger() takes 1 positional argument but 3 positional arguments ..."). Hold it below 1.46 until
 # FastAPI catches up.
 opentelemetry-api<1.46
+# IANA time zone data for zoneinfo (the location page cuts days in the viewer's zone); slim images have none.
+tzdata==2025.2

@@ -28,6 +28,60 @@ HEADER = 32                      # magic, epoch (int64), cell count (int64), sou
 MIN_CELLS = 100_000              # smaller grids (tests, regional fixtures) just stay in memory
 STORE = os.environ.get("WR_DECODED_STORE", "1") != "0"        # 0: keep the frames in memory instead (as float32)
 
+# OPEN FILES. Every mapped frame holds a file descriptor for as long as it lives (CPython's mmap keeps its own copy
+# of the descriptor; Python 3.13's trackfd=False would drop it, the image runs 3.12). A worker holding the grids it
+# serves maps a few thousand frames: about 108 per NBM element (the wind alone is four elements) and 72 per NAQFC
+# pollutant and cycle. That is over the usual 1024 soft limit, and past it EVERYTHING that opens a file fails
+# (GRIB parses, downloads, the cache-writer connection), which is what took the server down. So: the soft limit is
+# raised to the hard one (no privileges needed; docker-compose.yml asks for a high hard limit), and if descriptors
+# still run low a frame is read into memory instead of being mapped, so the server gets slower and larger but keeps
+# working.
+WANT_OPEN_FILES = int(os.environ.get("WR_OPEN_FILES", "65536"))
+FD_HEADROOM = 0.8                # map only while fewer than this share of the soft limit is in use
+
+
+def raise_open_file_limit(want=None):
+    """Raise this process's soft open-file limit toward `want` (at most the hard limit). Returns the soft limit
+    now in force, or None where it can't be read. Never lowers it."""
+    want = WANT_OPEN_FILES if want is None else want
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = want if hard == resource.RLIM_INFINITY else min(want, hard)
+        if soft != resource.RLIM_INFINITY and soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            soft = target
+        if soft != resource.RLIM_INFINITY and soft < 4096:
+            logger.warning("open-file limit is only %s (hard limit %s): memory-mapped forecast frames need more; "
+                           "raise it (docker-compose.yml: ulimits.nofile)", soft, hard)
+        return None if soft == resource.RLIM_INFINITY else soft
+    except (ImportError, ValueError, OSError):
+        return None
+
+
+def _open_files():
+    """How many descriptors this process has open, or None where that can't be told."""
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return None
+
+
+def room_to_map():
+    """True while mapping one more frame leaves the process well inside its open-file limit."""
+    try:
+        import resource
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (ImportError, ValueError, OSError):
+        return True
+    if soft == resource.RLIM_INFINITY:
+        return True
+    used = _open_files()
+    return used is None or used < soft * FD_HEADROOM
+
+
+_OPEN_FILE_LIMIT = raise_open_file_limit()
+
 
 _WARN_EVERY = 60.0               # seconds between reports that frames are not being stored
 _warned_at = None
@@ -47,6 +101,19 @@ def _warn_not_stored(dec):
         _warned_at, _skipped = now, 0
     else:
         _skipped += 1
+
+
+_low_warned_at = None
+
+
+def _warn_low_on_files(dec):
+    """Say (at most once a minute) that frames are being read into memory for want of file descriptors."""
+    global _low_warned_at
+    now = time.monotonic()
+    if _low_warned_at is None or now - _low_warned_at >= _WARN_EVERY:
+        logger.warning("running low on open files (%s in use, limit %s): reading decoded frames into memory "
+                       "instead of mapping them (first: %s)", _open_files(), _OPEN_FILE_LIMIT, dec)
+        _low_warned_at = now
 
 
 def blob(epoch, arr, source_size=0):
@@ -75,6 +142,10 @@ def open_frame(dec, newer_than=None, source_size=None, epoch=None):
             return None
         if epoch is not None and e != int(epoch):
             return None
+        if not room_to_map():                          # few descriptors left: read it, don't map it
+            _warn_low_on_files(dec)
+            vals = np.fromfile(dec, dtype=np.float32, count=n, offset=HEADER)
+            return (int(e), vals) if vals.size == n else None
         return int(e), np.memmap(dec, dtype=np.float32, mode="r", offset=HEADER, shape=(n,))
     except (OSError, ValueError, struct.error):
         return None
@@ -100,6 +171,9 @@ def keep(dec, epoch, vals, source_size=0, newer_than=None):
         return vals
     arr = flat.astype(np.float32, copy=False)
     if not STORE:
+        return arr
+    if not room_to_map():                              # (it would come back read into memory anyway)
+        _warn_low_on_files(dec)
         return arr
     try:
         data = blob(epoch, arr, source_size)

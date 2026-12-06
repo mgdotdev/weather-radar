@@ -62,7 +62,7 @@ class TestSetting:
         lists = re.findall(r'for \(const k of \[("lat", "lon".*?)\]\) \{', HTML, re.S)
         assert len(lists) == 2
         for lst in lists:
-            assert all(f'"{k}"' in lst for k in ("cursorBox", "floatScrubber", "attribution"))
+            assert all(f'"{k}"' in lst for k in ("cursorBox", "pinCoords", "floatScrubber", "attribution"))
 
     def test_readout_is_hidden_when_off(self):
         assert 'if (!showCursorBox || !cursorPx)' in HTML

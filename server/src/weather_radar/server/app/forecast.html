@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{{label}} — Forecast</title>
+  <title>Forecast</title>
   <style>
     :root { color-scheme: light; }
     * { box-sizing: border-box; }
@@ -46,7 +46,7 @@
 </head>
 <body>
   <header>
-    <h1 id="title">{{label}}</h1>
+    <h1 id="title"></h1>
     <div class="sub" id="subtitle"></div>
   </header>
   <div class="wrap">
@@ -84,12 +84,14 @@
 
     const LAT = {{starting_latitude}};
     const LON = {{starting_longitude}};
-    const KIND = "{{kind}}";
-    const ATTRIBUTE = "{{attribute}}";
-    const LABEL = "{{label}}";
+    const KIND = {{kind}};
+    const ATTRIBUTE = {{attribute}};
+    const LABEL = {{label}};
     const COLOR_RAMP = {{color_ramp}};
     const DAYS = {{days}};
     const LOCATION_NAME = {{location_name}};
+    document.title = LABEL + " — Forecast";
+    document.getElementById("title").textContent = LABEL;
 
     // Interpolate the ramp ([pos, "rgb(...)", ...]) at t in [0,1] -> "rgb()".
     const rampStops = (() => {
@@ -163,7 +165,8 @@
         byDay.get(k).vals.push({ t, v });
       }
 
-      const days = order.slice(0, DAYS).map(k => byDay.get(k));
+      // Every day the data covers (as far as the graph and the map go), unless the URL asks for fewer (`days`).
+      const days = (DAYS > 0 ? order.slice(0, DAYS) : order).map(k => byDay.get(k));
       if (!days.length) {
         document.getElementById("msg").textContent = "No forecast data for this location.";
         return;

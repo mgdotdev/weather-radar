@@ -233,11 +233,19 @@ def _primary(attribute):
 
 # --- Cycle resolution -------------------------------------------------------
 
-_CYCLE_CACHE = {"resolved": None, "at": 0.0}
+_CYCLE_CACHE = {"resolved": None, "at": 0.0, "ttl": None}
 _CYCLE_LOCK = threading.Lock()
 # Re-resolve the latest cycle at most this often (NBM publishes ~hourly cycles
 # but each takes time to appear; probing every request is wasteful).
 _CYCLE_RECHECK_SECONDS = int(os.environ.get("NBM_CYCLE_RECHECK_SECONDS", "900"))
+# A new cycle is not switched to while NOAA is still uploading it (its first hour appears minutes before its last;
+# switching at the first one gave a forecast window of a day or two instead of eleven). Until it is complete the
+# previous cycle stays in use, and the new one is looked at again this often, so the switch follows within a minute
+# or two of the upload finishing ...
+_CYCLE_PENDING_RECHECK_SECONDS = int(os.environ.get("NBM_CYCLE_PENDING_RECHECK_SECONDS", "60"))
+# ... or, if it never looks complete (NOAA publishing fewer hours than before, say), after this long anyway.
+_CYCLE_SETTLE_SECONDS = int(os.environ.get("NBM_CYCLE_SETTLE_SECONDS", "1800"))
+_PENDING_SINCE = {}          # (day, cc) -> when it was first seen still uploading
 
 
 def _cycle_dir_url(day, cc):
@@ -322,30 +330,80 @@ def _cycle_available(day, cc):
     return _http_get(_idx_url(day, cc, 1)) is not None
 
 
+def _complete(hours, reference):
+    """Whether a cycle's published `hours` are the whole forecast: as many hours, reaching as far, as `reference`
+    (the cycle it would replace, or the usual schedule)."""
+    return len(hours) >= len(reference) and max(hours) >= max(reference)
+
+
 def latest_cycle(force=False):
-    """Resolve (day, cc) of the newest available NBM cycle, cached briefly.
-    Probes the current and prior day across CYCLES newest-first."""
+    """Resolve (day, cc) of the newest COMPLETE NBM cycle, cached briefly.
+    Probes the current and prior day across CYCLES newest-first. A cycle whose upload has begun but not finished is
+    passed over for the one before it (see _CYCLE_PENDING_RECHECK_SECONDS), unless it has been uploading for longer
+    than _CYCLE_SETTLE_SECONDS, or nothing older is available, or its hours can't be listed (the old rule then: its
+    first hour is there)."""
     now = time.time()
     with _CYCLE_LOCK:
+        ttl = _CYCLE_CACHE.get("ttl") or _CYCLE_RECHECK_SECONDS
         if (not force and _CYCLE_CACHE["resolved"] is not None
-                and now - _CYCLE_CACHE["at"] < _CYCLE_RECHECK_SECONDS):
+                and now - _CYCLE_CACHE["at"] < ttl):
             return _CYCLE_CACHE["resolved"]
+        previous = _CYCLE_CACHE["resolved"]
+
+    # What a complete cycle looks like: the one in use now, or the usual schedule.
+    reference = list(_DEFAULT_HOURS)
+    if previous is not None:
+        with _HOURS_LOCK:
+            hit = _HOURS_CACHE.get(previous)
+        if hit is not None and hit[1]:
+            reference = hit[1]
 
     today = datetime.now(timezone.utc)
+    resolved, pending, fallback = None, None, None
     for ago in (0, 1):
         day = (today - timedelta(days=ago)).strftime("%Y%m%d")
         for cc in CYCLES:
             # Don't consider a future cycle on today's date.
             if ago == 0 and int(cc) > today.hour:
                 continue
-            if _cycle_available(day, cc):
-                resolved = (day, cc)
-                with _CYCLE_LOCK:
-                    _CYCLE_CACHE["resolved"] = resolved
-                    _CYCLE_CACHE["at"] = now
-                logger.warning("NBM latest cycle: blend.%s/%s", day, cc)
-                return resolved
-    return None
+            if not _cycle_available(day, cc):
+                continue
+            key = (day, cc)
+            fallback = fallback or key
+            hours = _published_hours(day, cc, fresh=(key != previous))
+            with _HOURS_LOCK:
+                listed = key in _HOURS_CACHE              # (a real listing, not the default schedule standing in for one)
+            if not listed or _complete(hours, reference):
+                resolved = key
+            else:
+                since = _PENDING_SINCE.setdefault(key, now)
+                if now - since >= _CYCLE_SETTLE_SECONDS:
+                    logger.warning("NBM cycle blend.%s/%s still has %d of %d hours after %d min; using it anyway",
+                                   day, cc, len(hours), len(reference), int((now - since) // 60))
+                    resolved = key
+                else:
+                    pending = pending or (key, len(hours))
+                    continue
+            break
+        if resolved:
+            break
+    resolved = resolved or fallback               # (nothing complete at all: the newest there is, as before)
+    if resolved is None:
+        return None
+    with _CYCLE_LOCK:
+        _CYCLE_CACHE["resolved"] = resolved
+        _CYCLE_CACHE["at"] = now
+        # a newer cycle is on its way: look again soon, so the switch follows the upload closely
+        _CYCLE_CACHE["ttl"] = _CYCLE_PENDING_RECHECK_SECONDS if pending else None
+    for key in [k for k in _PENDING_SINCE if k == resolved or k < resolved]:
+        _PENDING_SINCE.pop(key, None)
+    if pending:
+        (pday, pcc), n = pending
+        logger.warning("NBM cycle blend.%s/%s is still uploading (%d of %d hours); staying on blend.%s/%s",
+                       pday, pcc, n, len(reference), *resolved)
+    if resolved != previous:
+        logger.warning("NBM latest cycle: blend.%s/%s", *resolved)
+    return resolved
 
 
 # --- Published forecast hours (bucket listing) ------------------------------
@@ -389,16 +447,16 @@ def _list_published_hours(day, cc):
     return sorted(hours) or None
 
 
-def _published_hours(day, cc):
+def _published_hours(day, cc, fresh=False):
     """Every forecast hour NBM has published for (day, cc), refreshed at most
     every NBM_CYCLE_RECHECK_SECONDS (a fresh cycle is still uploading its later
-    hours, so the list grows for a while). Falls back to the verified default
-    schedule when the listing is unavailable."""
+    hours, so the list grows for a while), or now with `fresh`. Falls back to the
+    verified default schedule when the listing is unavailable."""
     key = (day, cc)
     now = time.time()
     with _HOURS_LOCK:
         hit = _HOURS_CACHE.get(key)
-    if hit is not None and now - hit[0] < _CYCLE_RECHECK_SECONDS:
+    if not fresh and hit is not None and now - hit[0] < _CYCLE_RECHECK_SECONDS:
         return hit[1]
     hours = _list_published_hours(day, cc)
     if not hours:
@@ -907,6 +965,20 @@ def _vector_grid(attribute):
     retry = [r for r in (speed.get("retry_at"), direction.get("retry_at")) if r is not None]
     return {**speed, "key": (speed["key"], direction["key"], attribute), "frames": frames,
             "retry_at": min(retry) if retry else None}
+
+
+def incomplete(attribute):
+    """True if a grid behind `attribute` (for the wind: speed, direction, gust and its spread) is loaded in this
+    process with forecast hours missing for a passing reason (see "retry_at" in _load_grid). Frames made from it
+    are short of the full forecast window, so they must not be kept as if they were current: the data-version token
+    counts the hours PUBLISHED, not the ones loaded, and would call them up to date. Looks only at what is loaded
+    (never loads anything)."""
+    names = set()
+    for a in VECTORS.get(attribute, (attribute,)):
+        vector = (ELEMENTS.get(a) or {}).get("vector")
+        names.update(vector[:2] if vector else (a,))
+    with _GRID_CACHE_LOCK:
+        return any((_GRID_CACHE.get(n) or {}).get("retry_at") is not None for n in names)
 
 
 def _grid_for(attribute):
