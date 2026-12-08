@@ -272,11 +272,11 @@ def test_dragging_across_a_chart_totals_the_stretch_and_keeps_it_until_cleared(o
 def test_the_wind_chart_has_arrows_pointing_where_the_wind_blows(open_page):
     o = open_page()
     data = _outlook_for(o)
-    arrows = o.pg.eval_on_selector_all("#chartWind svg path.arrow", "els => els.map(e => ({b: +e.dataset.bearing, t: e.getAttribute('transform')}))")
+    arrows = o.pg.eval_on_selector_all("#chartWind svg g.arrow", "els => els.map(e => ({b: +e.dataset.bearing, t: e.getAttribute('transform')}))")
     assert len(arrows) >= 5
     allowed = {round((h["from"] + 180) % 360) % 360 for h in data["hourly"] if h["from"] is not None}
     assert all(a["b"] % 360 in allowed and f"rotate({a['b']})" in a["t"] for a in arrows)      # blowing TOWARD = coming-from + 180
-    assert o.pg.locator("#chartTemp svg path.arrow").count() == 0 and o.errors == []
+    assert o.pg.locator("#chartTemp svg g.arrow").count() == 0 and o.errors == []
 
 
 def test_shift_arrows_select_a_stretch_from_the_keyboard(open_page):

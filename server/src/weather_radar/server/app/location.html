@@ -441,6 +441,11 @@
       const hrs = Math.max(1, Math.round(sec / 3600));
       return hrs < 48 ? `${hrs} h` : `${Math.floor(hrs / 24)} d${hrs % 24 ? ` ${hrs % 24} h` : ""}`;
     }
+    // The wind arrow: a soft circular badge with a solid arrowhead inside, tip up (rotated to where the wind blows).
+    const ARROW_SHAPES = [
+      ["circle", { r: 8.5, fill: "var(--wind)", "fill-opacity": 0.15, stroke: "var(--wind)", "stroke-opacity": 0.5 }],
+      ["path", { d: "M0,-5.5 L3.8,4.5 L0,2.2 L-3.8,4.5 Z", fill: "var(--wind)", "stroke-linejoin": "round" }],
+    ];
     // spec: { title, unit, lines: [{ key, label, color, dash }], arrows: true | falsy (wind arrows in a band over the plot), bars: [{ key, label, color }] (stacked in order, on one scale), tip(hour) -> [lines], range({a, b, hours}) -> [lines] for a dragged stretch, summary }
     function drawChart(host, hours, days, spec) {
       host.replaceChildren();
@@ -495,9 +500,9 @@
         hours.forEach((x, i) => {
           if (i % every || x.from === null || x.from === undefined || x.wind === null) return;
           const bearing = (x.from + 180) % 360, size = 0.625 + 0.35 * Math.min(1, x.wind / top);       // a stronger wind, a bigger arrow
-          // a filled, notched arrowhead (a compass-needle shape) rather than a stick: tip up, centred on its own middle
-          svg.append(s("path", { d: "M0,-9 L5.5,8 L0,4.2 L-5.5,8 Z", fill: "var(--wind)", "fill-opacity": 0.85, stroke: "var(--card)", "stroke-width": 0.8, "stroke-linejoin": "round",
-                                 transform: `translate(${X(x.t).toFixed(1)},${T - 13}) rotate(${bearing.toFixed(0)}) scale(${size.toFixed(2)})`, class: "arrow", "data-bearing": bearing.toFixed(0), "pointer-events": "none" }));
+          const g = s("g", { transform: `translate(${X(x.t).toFixed(1)},${T - 13}) rotate(${bearing.toFixed(0)}) scale(${size.toFixed(2)})`, class: "arrow", "data-bearing": bearing.toFixed(0), "pointer-events": "none" });
+          for (const [tag, attrs] of ARROW_SHAPES) g.append(s(tag, attrs));
+          svg.append(g);
         });
       }
       if (bars.length) {                                     // stacked: each hour's bars sit on top of one another, on one scale
