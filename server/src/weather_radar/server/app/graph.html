@@ -1,5 +1,9 @@
-<html>
+<!DOCTYPE html>
+<html lang="en">
 <head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Forecast graph</title>
 	<script src='https://cdn.plot.ly/plotly-2.35.2.min.js'></script>
   {{dark_mode}}
   <style>
@@ -20,6 +24,17 @@
       border-bottom-color: transparent !important; border-top-color: #69738a !important; }
     /* The graph fills the window exactly; nothing on this page should ever scroll. */
     html, body { overflow: hidden; }
+    /* (Standards mode: Plotly's wrapper would otherwise be 0px tall, and the toolbar is placed from ITS bottom.) */
+    #graph .plot-container { height: 100%; }
+    /* Loading / error message over the plot (neutral grey: readable on the light plot and on the inverted dark one). */
+    #status { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 5; max-width: 80vw; text-align: center;
+              font-family: sans-serif; font-size: 15px; color: #777; pointer-events: none; }
+    #status[hidden] { display: none; }
+    #status button { pointer-events: auto; margin-top: 10px; font: inherit; padding: 6px 16px; border-radius: 8px; border: 1px solid #aaa;
+                     background: #fff; color: #333; cursor: pointer; }
+    #status .dots::after { content: ""; animation: dots 1.2s steps(4, end) infinite; }
+    @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
+    @media (prefers-reduced-motion: reduce) { #status .dots::after { animation: none; content: "..."; } }
   </style>
 </head>
 
@@ -42,7 +57,8 @@
 	               height: 12px; cursor: nwse-resize; opacity: 0.45;
 	               line-height: 1; font-size: 11px; user-select: none;">◢</span>
 	</div>
-	<div id='graph' style="height: 100vh; width: 100vw; margin: 0px; padding: 0px;"/>
+	<div id="status" role="status" aria-live="polite" hidden></div>
+	<div id='graph' style="height: 100vh; width: 100vw; margin: 0px; padding: 0px;"></div>
 </body>
 <script>
 
@@ -297,13 +313,15 @@
   // window (a big window keeps its 24px, a small one shrinks gradually) and the margins follow
   // the type size; the toolbar's band under the labels is a constant 34px, its icons don't scale.
   function fit(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
+  let dualAxis = false                                           // two units are plotted: the second one's axis is on the right
   function sizing(w, h) {
     const side = Math.min(w, h)
     const f = is_ha ? fit(Math.round(side / 22), 9, 12) : fit(Math.round(side / 28), 9, 24)
     return {
       f,
       l: Math.round(f * 3 + 8),                                   // y tick labels ("70", "-12.5")
-      r: Math.round(f * 1.6 + 6),                                 // the last x label overhangs the plot's right edge
+      r: dualAxis ? Math.round(f * 3 + 8)                         // (a second axis' tick labels)
+                  : Math.round(f * 1.6 + 6),                      // the last x label overhangs the plot's right edge
       t: topMargin(w, h, is_ha ? fit(Math.round(side / 4), 34, 70) : fit(Math.round(side / 9), 34, 70)),
       // two lines of x labels + a band for the toolbar. In a very short window (a small dashboard
       // card, under 200px) the band would cost a fifth of the height, so the toolbar just
@@ -355,7 +373,12 @@
       }
     )
   }
-  layout.xaxis = Object.assign({}, layout.xaxis, { tickangle: 0 })     // never rotate the date labels (they would be clipped)
+  layout.xaxis = Object.assign({}, layout.xaxis, { tickangle: 0, hoverformat: '%a %b %-d, %-I:%M %p' })   // (never rotate the date labels: they would be clipped)
+  const GRID = 'rgba(128,128,128,0.2)'
+  layout.xaxis.gridcolor = GRID
+  layout.yaxis = Object.assign({}, layout.yaxis, { gridcolor: GRID, zeroline: false })
+  layout.hovermode = 'x unified'                                       // one readout for every curve at the pointer's time
+  layout.colorway = ['#1f77b4', '#e8730c', '#2ca02c', '#c62f3d', '#8e5bc4', '#8c6d3f', '#d65fa6', '#5f6b76']
   applySizing()
 
   // Re-fit when the window changes size (a rotated tablet, a dashboard card reflowing, the
@@ -373,10 +396,12 @@
   window.addEventListener("wr-title-layout", refit)               // the title was resized, edited or moved
 
   let data = []
+  // Plotly's toolbar without the box/lasso select tools (nothing here can be selected) and its logo.
+  const plotConfig = { responsive: true, displaylogo: false, modeBarButtonsToRemove: ['select2d', 'lasso2d'] }
 
   // responsive: re-lay-out when the window/iframe is resized (a Home Assistant card
   // reflowing, a rotated tablet). Without it the plot keeps its load-time size.
-  Plotly.newPlot('graph', data, layout, { responsive: true });
+  Plotly.newPlot('graph', data, layout, plotConfig);
 
   // The date axis names the weekday ("Wednesday, Dec 2"). A format with a newline keeps Plotly's
   // own behaviour of printing the date line only on the first tick and where the day changes,
@@ -428,57 +453,113 @@
   }
   document.getElementById('graph').on('plotly_afterplot', fitDateAxis)
 
-  document.addEventListener("DOMContentLoaded", async function() {
+  // "temperature" -> "Temperature", "wind-speed" -> "Wind speed"
+  function pretty(param) {
+    const t = String(param).replace(/[-_]+/g, ' ').trim()
+    return t.charAt(0).toUpperCase() + t.slice(1)
+  }
+
+  // the unit as the sources spell it -> as it is written ("degF" -> "°F")
+  const UNITS = { degF: '°F', degC: '°C', degK: 'K' }
+  const nice = (u) => UNITS[u] || u
+
+  const statusEl = document.getElementById('status')
+  function showStatus(text, retry) {
+    statusEl.replaceChildren()
+    const msg = document.createElement('div')
+    msg.textContent = text
+    if (!retry) { const d = document.createElement('span'); d.className = 'dots'; msg.append(d) }
+    statusEl.append(msg)
+    if (retry) {
+      const btn = document.createElement('button')
+      btn.type = 'button'; btn.textContent = 'Try again'
+      btn.addEventListener('click', retry)
+      statusEl.append(btn)
+    }
+    statusEl.hidden = false
+  }
+
+  // One curve's series: {param, unit, x, y}, or null when the point has no data for it. Throws when the request fails.
+  async function fetchSeries(lat, lon, dt, model, param) {
+    const url = `/api/models/${encodeURIComponent(model)}/params/${encodeURIComponent(param)}`
+    const r = await fetch(`${url}?lat=${lat}&lon=${lon}&dt=${dt}`)
+    if (!r.ok) throw new Error(`HTTP ${r.status}`)
+    const res = await r.json()
+    // No data for this point/parameter (e.g. outside the grid): skip the curve instead of leaving a blank page.
+    if (!res || !Array.isArray(res.features) || res.features.length === 0) return null
+    // `time` is UTC epoch milliseconds. Wrap in a JS Date so Plotly renders the axis in the USER'S
+    // BROWSER-LOCAL timezone (Plotly formats Date objects in local time), not a server-side or fixed zone.
+    return {
+      param,
+      unit: res.features[0]["properties"]["uom"],
+      x: res.features.map((f) => new Date(f["properties"]["time"])),
+      y: res.features.map((f) => f["properties"][param]),
+    }
+  }
+
+  async function load() {
     let dt = {{dt}}
     let lat = {{starting_latitude}}
     let lon = {{starting_longitude}}
     let models = {{weather_models}}
-    const missing = []
+    showStatus('Loading the forecast')
+    const wanted = []
+    for (const model of Object.keys(models)) for (const param of models[model]) wanted.push([model, param])
 
-    for (let model of Object.keys(models)) {
-      let params = models[model]
-      for (let param of params) {
-        let url = `/api/models/${encodeURIComponent(model)}/params/${encodeURIComponent(param)}`
-        let query = `?lat=${lat}&lon=${lon}&dt=${dt}`
-        let res = await fetch(url+query).then(res => res.json())
-        // No data for this point/parameter (e.g. outside the grid): skip the
-        // curve instead of throwing and leaving a blank page.
-        if (!res || !Array.isArray(res.features) || res.features.length === 0) {
-          console.warn(`no forecast data for ${model}/${param} at ${lat},${lon}`)
-          missing.push(param)
-          continue
-        }
-        let x = []
-        let y = []
-        for (let feature of res.features) {
-          y.push(feature["properties"][param])
-          // `time` is UTC epoch milliseconds. Wrap in a JS Date so Plotly
-          // renders the axis in the USER'S BROWSER-LOCAL timezone (Plotly
-          // formats Date objects in local time), instead of a server-side or
-          // fixed zone.
-          const t = feature["properties"]["time"]
-          x.push(typeof t === "number" ? new Date(t) : new Date(t))
-        }
-        let unit = res.features[0]["properties"]["uom"]
-        let trace = {
-          x: x,
-          y: y,
-          type: 'scatter',
-          name: `${param} (${unit})`,
-        }
-        data.push(trace)
-      }
-    }
-    Plotly.redraw('graph', data, layout);
-    if (missing.length) {
-      Plotly.relayout('graph', {
-        annotations: [{
-          text: `No forecast data for ${missing.join(", ")} at this point`,
-          xref: 'paper', yref: 'paper', x: 0.5, y: data.length ? 1.04 : 0.5,
-          showarrow: false, font: { size: data.length ? 13 : 18 },
-        }],
+    // every curve at once (they used to load one after another)
+    const results = await Promise.all(wanted.map(([model, param]) =>
+      fetchSeries(lat, lon, dt, model, param).catch((e) => { console.warn(`${model}/${param}: ${e.message}`); return { failed: param } })))
+    const failed = results.filter((r) => r && r.failed).map((r) => r.failed)
+    const series = results.filter((r) => r && !r.failed)
+    const missing = wanted.map((w) => w[1]).filter((p) => !series.some((r) => r.param === p) && !failed.includes(p))
+    for (const p of missing) console.warn(`no forecast data for ${p} at ${lat},${lon}`)
+
+    if (failed.length && !series.length) { showStatus("Couldn't load the forecast.", load); return }
+    statusEl.hidden = true
+
+    // Curves in different units (°F and mph) on one axis squash each other: with exactly two units, the second goes
+    // on its own axis at the right, and each axis' numbers are coloured like its first curve.
+    const units = [...new Set(series.map((r) => r.unit))]
+    dualAxis = units.length === 2
+    const color = (i) => layout.colorway[i % layout.colorway.length]
+    data.length = 0
+    series.forEach((r, i) => {
+      data.push({
+        x: r.x, y: r.y, type: 'scatter', mode: 'lines',
+        name: `${pretty(r.param)} (${nice(r.unit)})`,
+        line: { width: 2.5, color: color(i) },
+        yaxis: dualAxis && r.unit === units[1] ? 'y2' : 'y',
+        hovertemplate: `%{y:.4~r} ${nice(r.unit)}<extra>${pretty(r.param)}</extra>`,
       })
+    })
+    layout.yaxis = Object.assign({}, layout.yaxis, { tickfont: {} })
+    delete layout.yaxis2
+    if (dualAxis) {
+      const first = (u) => color(series.findIndex((r) => r.unit === u))
+      layout.yaxis.tickfont = { color: first(units[0]) }
+      layout.yaxis2 = { overlaying: 'y', side: 'right', showgrid: false, zeroline: false, tickfont: { color: first(units[1]) } }
     }
-  })
+
+    // A dotted "Now" line when the forecast spans the present moment, and a note for anything we couldn't draw.
+    const stamps = series.flatMap((r) => [r.x[0].getTime(), r.x[r.x.length - 1].getTime()])
+    const now = Date.now()
+    const withNow = stamps.length && now > Math.min(...stamps) && now < Math.max(...stamps)
+    layout.shapes = withNow ? [{ type: 'line', xref: 'x', yref: 'paper', x0: new Date(now), x1: new Date(now), y0: 0, y1: 1,
+                                 line: { color: 'rgba(128,128,128,0.8)', width: 1, dash: 'dot' } }] : []
+    layout.annotations = []
+    if (withNow) layout.annotations.push({ x: new Date(now), xref: 'x', y: 0, yref: 'paper', yanchor: 'bottom', xanchor: 'left', xshift: 4, text: 'Now',
+                                           showarrow: false, font: { size: Math.max(9, layout.font.size - 2), color: '#888' } })
+    const notes = []
+    if (missing.length) notes.push(`No forecast data for ${missing.join(", ")} at this point`)
+    if (failed.length) notes.push(`Couldn't load ${failed.join(", ")}`)
+    if (notes.length) layout.annotations.push({
+      text: notes.join(". "), xref: 'paper', yref: 'paper', x: 0.5, y: data.length ? 1.04 : 0.5,
+      showarrow: false, font: { size: data.length ? 13 : 18 } })
+    if (!data.length) showStatus('No forecast data for this point.')
+
+    applySizing()
+    Plotly.react('graph', data, layout, plotConfig)
+  }
+  document.addEventListener("DOMContentLoaded", load)
 </script>
 </html>

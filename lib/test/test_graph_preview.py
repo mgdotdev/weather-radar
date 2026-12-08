@@ -372,7 +372,7 @@ class TestSampleData:
         _wait_traces(pg, 1)
         n, uom = pg.evaluate("""() => { const g = document.getElementById('frame').contentDocument.getElementById('graph')
             return [g.data[0].x.length, g.data[0].name] }""")
-        assert n == 72 * 8 + 1 and "degF" in uom                     # 72 h at the default 450 s step
+        assert n == 72 * 8 + 1 and "°F" in uom                       # 72 h at the default 450 s step (the series' "degF", as written)
 
     def test_turning_it_off_drops_the_flag_from_the_frame(self, pv):
         open_preview, _ = pv

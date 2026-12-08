@@ -116,6 +116,13 @@ OUTLOOK_SOURCES = {
     "ozone": ("aqi", "ozone"),
 }
 OUTLOOK_STEP = 3600
+# The air-quality chart DRAWS the spline at this finer step (the page still reads values at the hour): name ->
+# (kind, series attribute). The hourly pm25/ozone above stay the source of the readouts and the badges.
+OUTLOOK_CURVES = {
+    "pm25-curve": ("aqi", "pm25"),
+    "ozone-curve": ("aqi", "ozone"),
+}
+OUTLOOK_CURVE_STEP = 300
 OUTLOOK_WORKERS = 4
 
 
@@ -138,22 +145,25 @@ def outlook_series(lat, lon, fetch=None):
     fetch = fetch or point_series
 
     def one(item):
-        name, (kind, attribute) = item
+        name, (kind, attribute, step) = item
         try:
-            return name, _points(fetch(kind, attribute, lat, lon, OUTLOOK_STEP), attribute)
+            return name, _points(fetch(kind, attribute, lat, lon, step), attribute)
         except Exception:
             logger.warning("outlook: %s unavailable at %s,%s", name, lat, lon, exc_info=True)
             return name, []
 
+    jobs = [(n, (k, a, OUTLOOK_STEP)) for n, (k, a) in OUTLOOK_SOURCES.items()]
+    jobs += [(n, (k, a, OUTLOOK_CURVE_STEP)) for n, (k, a) in OUTLOOK_CURVES.items()]
     with ThreadPoolExecutor(max_workers=OUTLOOK_WORKERS) as pool:
-        return {name: pts for name, pts in pool.map(one, OUTLOOK_SOURCES.items()) if pts}
+        return {name: pts for name, pts in pool.map(one, jobs) if pts}
 
 
 # --- Pre-warm ---------------------------------------------------------------
 
 def location_targets(lat, lon):
     """[(kind, attribute, lat, lon, dt)]: every series the location page at a point reads."""
-    return [(kind, attr, lat, lon, OUTLOOK_STEP) for kind, attr in OUTLOOK_SOURCES.values()]
+    return ([(kind, attr, lat, lon, OUTLOOK_STEP) for kind, attr in OUTLOOK_SOURCES.values()]
+            + [(kind, attr, lat, lon, OUTLOOK_CURVE_STEP) for kind, attr in OUTLOOK_CURVES.values()])
 
 
 def targets_for_url(url, all_models=False):

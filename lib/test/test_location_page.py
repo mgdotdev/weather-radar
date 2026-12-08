@@ -34,7 +34,7 @@ def _collection(attribute, values, start=1_800_000_000):
 
 def test_series_are_read_from_the_graph_feature_collections_with_times_in_seconds():
     got = pointseries.outlook_series(LAT, LON, fetch=lambda kind, attr, lat, lon, dt: _collection(attr, [1.0, 2.0, 3.0]))
-    assert set(got) == set(pointseries.OUTLOOK_SOURCES)
+    assert set(got) == set(pointseries.OUTLOOK_SOURCES) | set(pointseries.OUTLOOK_CURVES)
     assert got["temperature"] == [(1_800_000_000, 1.0), (1_800_003_600, 2.0), (1_800_007_200, 3.0)]
 
 
@@ -74,7 +74,7 @@ def test_the_endpoint_returns_the_outlook_and_names_what_is_missing(client, monk
     body = r.json()
     assert body["available"] is True and body["meta"]["tz"] == "America/Los_Angeles"
     assert body["now"]["temp"] == 50.0 and "wind-speed" in body["meta"]["missing"] and "temperature" not in body["meta"]["missing"]
-    assert set(body) == {"available", "meta", "window", "now", "air", "hourly", "daily", "notable"}
+    assert set(body) == {"available", "meta", "window", "now", "air", "hourly", "daily", "notable", "curves"}
 
 
 def test_the_endpoint_with_no_data_is_an_empty_outlook_not_an_error(monkeypatch):
@@ -187,7 +187,8 @@ def test_the_page_shows_every_section_from_the_data_with_no_errors(open_page):
     assert pg.inner_text("#cond") == data["now"]["condition"]
     assert pg.locator("#notable .note").count() == len(data["notable"]) > 0
     assert pg.locator("#daily .day").count() == len(data["daily"]) >= 3
-    assert pg.locator("#hourly .hr").count() == min(48, len(data["hourly"]))
+    assert pg.locator("#hourly").count() == 0 and pg.locator("#daily .hours").count() == len(data["daily"])
+    assert pg.locator("#daily .hours:visible").count() == 0                 # (the hours start out hidden)
     assert pg.locator("#chartTemp svg path").count() >= 2 and pg.locator("#chartWind svg path").count() >= 2
     assert not pg.locator("#airSection").is_hidden() and pg.locator("#chartAir svg path").count() >= 1
     assert o.errors == []
@@ -293,22 +294,79 @@ def test_the_dark_theme_can_be_asked_for_and_is_the_default_only_when_the_device
     ctx.close()
 
 
+def _open_every_day(pg):
+    for row in pg.locator("#daily .day").all():
+        row.click()
+
+
 @pytest.mark.parametrize("width", [1100, 390])
-def test_every_hour_in_the_strip_is_drawn_the_same_way_including_the_first_hour_of_a_day(open_page, width):
-    """The first hour of each day (the one labelled with the weekday) was once styled as a day-by-day row: a
-    700-px-wide grid with its contents spread across it, because both used the class name "day"."""
+def test_every_hour_in_a_days_strip_is_drawn_the_same_way(open_page, width):
+    """(The first hour of a day was once styled as a day-by-day row: a 700-px-wide grid with its contents spread
+    across it, because both used the class name "day".)"""
     o = open_page(width=width, height=800)
-    cells = o.pg.evaluate("""() => [...document.querySelectorAll('#hourly .hr')].map(e => {
+    _open_every_day(o.pg)
+    o.pg.wait_for_timeout(400)                                                # (let them finish growing open)
+    cells = o.pg.evaluate("""() => [...document.querySelectorAll('#daily .hr')].map(e => {
         const r = e.getBoundingClientRect(), s = getComputedStyle(e)
         return { label: e.querySelector('.t').innerText, w: Math.round(r.width), display: s.display,
                  temp: e.querySelector('.tp').getBoundingClientRect().left - r.left } })""")
-    days = [c for c in cells if c["label"] in ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")]
-    assert len(cells) == 48 and len(days) >= 1, [c["label"] for c in cells]
+    data = _outlook_for(o)
+    assert len(cells) == len([h for h in data["hourly"] if data["daily"][0]["start"] <= h["t"] < data["daily"][-1]["end"]]) > 24
+    assert cells[0]["label"] == "Now"
     normal = cells[1]
     for c in cells:
         assert (c["w"], c["display"]) == (normal["w"], normal["display"]), c
         assert abs(c["temp"] - normal["temp"]) <= 1, c                     # its contents are stacked in the cell
     assert o.pg.locator("#daily .day").first.evaluate("e => getComputedStyle(e).display") == "grid"   # (rows unchanged)
+
+
+def test_selecting_a_day_shows_its_hours_and_selecting_it_again_hides_them(open_page):
+    o = open_page()
+    pg = o.pg
+    data = _outlook_for(o)
+    row = pg.locator("#daily .day").nth(1)
+    panel = pg.locator("#daily .hours").nth(1)
+    assert row.get_attribute("aria-expanded") == "false" and panel.is_hidden()
+    row.click()
+    panel.wait_for(state="visible")                                           # (it grows open, rather than appearing)
+    assert row.get_attribute("aria-expanded") == "true"
+    day = data["daily"][1]
+    assert panel.locator(".hr").count() == len([h for h in data["hourly"] if day["start"] <= h["t"] < day["end"]])
+    assert pg.locator("#daily .hours:visible").count() == 1                  # (only that day)
+    row.click()
+    panel.wait_for(state="hidden")                                            # (and shrinks away)
+    assert row.get_attribute("aria-expanded") == "false" and o.errors == []
+
+
+def test_a_day_opens_from_the_keyboard_and_is_announced_as_a_button(open_page):
+    o = open_page()
+    row = o.pg.locator("#daily .day").first
+    assert row.get_attribute("role") == "button" and row.get_attribute("tabindex") == "0"
+    row.focus()
+    o.pg.keyboard.press("Enter")
+    o.pg.locator("#daily .hours").first.wait_for(state="visible")
+    assert row.get_attribute("aria-expanded") == "true"
+    o.pg.keyboard.press(" ")
+    o.pg.locator("#daily .hours").first.wait_for(state="hidden")
+    assert row.get_attribute("aria-expanded") == "false"
+    assert o.pg.locator("#" + row.get_attribute("aria-controls")).count() == 1
+
+
+def test_an_open_day_stays_open_when_the_forecast_refreshes(open_page):
+    o = open_page()
+    o.pg.locator("#daily .day").nth(2).click()
+    before = len(o.served)
+    o.pg.evaluate("load(false)")
+    o.pg.wait_for_function(f"document.querySelectorAll('#daily .day').length > 0")
+    for _ in range(50):                                                       # (until the refresh has been answered)
+        if len(o.served) > before:
+            break
+        o.pg.wait_for_timeout(100)
+    o.pg.wait_for_timeout(300)
+    assert len(o.served) > before
+    assert o.pg.locator("#daily .day").nth(2).get_attribute("aria-expanded") == "true"
+    o.pg.locator("#daily .hours").nth(2).wait_for(state="visible")
+    assert o.errors == []
 
 
 def test_the_page_rounds_halves_away_from_zero_like_the_notes_do(open_page):
@@ -371,3 +429,66 @@ def test_a_stale_window_shows_the_days_but_not_a_made_up_current_temperature(ope
     assert "aren't available" in o.pg.inner_text("#hero") and o.pg.locator("#daily .day").count() >= 3
     assert o.errors == []
 
+
+
+# --- the air-quality curve ------------------------------------------------------------------------------
+
+def test_the_air_quality_curve_is_asked_for_at_a_fine_step_and_the_readings_at_the_hour():
+    asked = []
+    pointseries.outlook_series(LAT, LON, fetch=lambda kind, attr, lat, lon, dt: asked.append((attr, dt)) or _collection(attr, [1.0]))
+    assert ("pm25", 3600) in asked and ("pm25", 300) in asked and ("ozone", 300) in asked
+    assert ("temperature", 300) not in asked
+
+
+def test_the_outlook_carries_the_air_curve_from_now_to_the_end_of_the_window():
+    from weather_radar.lib import outlook
+    t0 = 1_800_000_000 - 1_800_000_000 % 3600
+    hourly = [(t0 + i * 3600, 40.0 + i) for i in range(48)]
+    fine = [(t0 + i * 300, 40.0 + i / 12 + 0.04) for i in range(12 * 47 + 1)]
+    out = outlook.build({"temperature": hourly, "pm25": hourly, "pm25-curve": fine}, LAT, LON, t0 + 2 * 3600 + 600, "UTC")
+    c = out["curves"]["pm25"]
+    assert "ozone" not in out["curves"]
+    assert c[0][0] == t0 + 2 * 3600 and c[-1][0] == t0 + 47 * 3600
+    assert all(b[0] - a[0] == 300 for a, b in zip(c, c[1:]))                 # a point every five minutes
+    assert all(round(v, 1) == v for _t, v in c)
+    assert [h["t"] for h in out["hourly"]][0] == t0 + 2 * 3600               # (the readouts stay hourly)
+
+
+def test_an_outlook_without_a_curve_has_none():
+    from weather_radar.lib import outlook
+    out = outlook.build({"temperature": [(1_800_000_000 + i * 3600, 50.0) for i in range(30)]}, LAT, LON, 1_800_000_000 + 3600, "UTC")
+    assert out["curves"] == {}
+
+
+def test_today_is_not_marked_part_but_a_cut_off_last_day_still_is(open_page):
+    o = open_page()
+    marks = o.pg.eval_on_selector_all("#daily .day", "els => els.map(e => getComputedStyle(e.querySelector('.dn'), '::after').content)")
+    assert marks[0] in ("none", "normal", '""')
+    data = _outlook_for(o)
+    for m, d in list(zip(marks, data["daily"]))[1:]:
+        assert (m == '" (part)"') == bool(d["partial_start"] or d["partial_end"]), (m, d["date"])
+
+
+def test_an_hours_wind_direction_is_always_on_its_own_line(open_page):
+    o = open_page(width=1100)
+    _open_every_day(o.pg)
+    o.pg.wait_for_timeout(400)
+    rows = o.pg.evaluate("""() => [...document.querySelectorAll('#daily .hr .w')].map(w => {
+        const speed = w.children[0], dir = w.querySelector('.wd')
+        return { text: w.innerText, speedBottom: speed && speed.getBoundingClientRect().bottom,
+                 dirTop: dir && dir.getBoundingClientRect().top } })""")
+    assert rows and all("mph" in r["text"] for r in rows)
+    with_dir = [r for r in rows if r["dirTop"] is not None]
+    assert with_dir and all(r["dirTop"] >= r["speedBottom"] - 1 and "\n" in r["text"] for r in with_dir), with_dir[:3]
+
+
+def test_ozone_is_with_the_current_conditions_and_the_air_section_is_only_the_chart(open_page):
+    o = open_page()
+    data = _outlook_for(o)
+    tiles = {t.split("\n")[0]: t for t in o.pg.locator("#hero .stat").all_inner_texts()}
+    assert "Air quality" not in tiles and "PM2.5" in tiles                    # (the old combined tile is now PM2.5 alone)
+    assert str(whole(data["air"]["pm25"]["aqi"])) in tiles["PM2.5"] and data["air"]["pm25"]["category"] in tiles["PM2.5"]
+    assert "Ozone" in tiles and str(whole(data["air"]["ozone"]["aqi"])) in tiles["Ozone"] and data["air"]["ozone"]["category"] in tiles["Ozone"]
+    assert o.pg.locator("#air").count() == 0
+    assert o.pg.locator("#airSection #chartAir svg").count() == 1 and o.pg.locator("#airSection .card:not(.chart)").count() == 0
+    assert o.errors == []

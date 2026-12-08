@@ -1892,7 +1892,8 @@ class TestGraphDateAxis:
 
     def _assert_clean(self, g, ticks):
         assert ticks and not any(t["rotated"] for t in ticks), [t["text"] for t in ticks]            # never rotated
-        for a, b in zip(ticks, ticks[1:]):
+        across = sorted(ticks, key=lambda t: t["left"])                  # (neighbours ON SCREEN: Plotly may reuse label elements out of order)
+        for a, b in zip(across, across[1:]):
             assert a["right"] <= b["left"] + 0.5, (a["text"], b["text"])                             # never overlapping
         assert g.errors == []
 
@@ -1979,7 +1980,8 @@ class TestGraphDateAxis:
         pg, _, _ = page
         g = self._open(pg, (1100, 700))
         assert g.evaluate("document.getElementById('graph').data.length") == 1
-        assert g.evaluate("document.getElementById('graph')._fullLayout.xaxis.hoverformat") in ("", None)
+        # the readout names the moment in words ("Mon Dec 7, 8:22 PM"), whatever format the axis labels settle on
+        assert g.evaluate("document.getElementById('graph')._fullLayout.xaxis.hoverformat") == "%a %b %-d, %-I:%M %p"
         g.close()
 
 
@@ -3281,3 +3283,126 @@ class TestWindLayerInThePage:
         from weather_radar.server import pointseries
         url = f"{ORIGIN}/map/models/wind/?lat={LAT}&lon={LON}&width={W}&height={H}&dt=3600{self.PINS}"
         assert {(k, a) for k, a, *_ in pointseries.targets_for_url(url)} == {("observation", "wind-speed")}
+
+
+class TestGraphPolish:
+    """Readable names and units, a second axis for a second unit, a "Now" marker, one readout for every curve,
+    a loading message, and a retry when the forecast can't be loaded."""
+
+    BASE = f"{ORIGIN}/graph/?lat=48.1&lon=-116.2&fixture=1&models="
+
+    def _open(self, pg, models, route=None, size=(900, 500)):
+        import json as _json
+        from urllib.parse import quote
+        g = pg.context.new_page()
+        g.errors = []
+        g.on("pageerror", lambda e: g.errors.append(str(e)))
+        if route:
+            g.route("**/api/models/**", route)
+        g.set_viewport_size({"width": size[0], "height": size[1]})
+        g.goto(self.BASE + quote(_json.dumps(models)))
+        return g
+
+    def _drawn(self, g, n):
+        g.wait_for_function(f"(() => {{ const d = document.getElementById('graph').data; return d && d.length === {n} && !!document.querySelector('.scatterlayer .trace') }})()", timeout=20000)
+
+    def test_curves_have_readable_names_and_units(self, page):
+        pg, _, _ = page
+        g = self._open(pg, {"observation": ["temperature", "wind-speed"]})
+        self._drawn(g, 2)
+        names = g.evaluate("document.getElementById('graph').data.map(t => t.name)")
+        assert names == ["Temperature (°F)", "Wind speed (mph)"] and g.errors == []
+        g.close()
+
+    def test_a_second_unit_gets_its_own_axis_on_the_right_and_one_unit_does_not(self, page):
+        pg, _, _ = page
+        g = self._open(pg, {"observation": ["temperature", "wind-speed"]})
+        self._drawn(g, 2)
+        assert g.evaluate("document.getElementById('graph').data.map(t => t.yaxis)") == ["y", "y2"]
+        assert g.evaluate("document.getElementById('graph')._fullLayout.yaxis2.side") == "right"
+        assert g.locator(".y2tick").count() > 0
+        g.close()
+        g = self._open(pg, {"observation": ["temperature", "dewpoint"]})
+        self._drawn(g, 2)
+        assert g.evaluate("document.getElementById('graph').data.map(t => t.yaxis)") == ["y", "y"]
+        assert g.locator(".y2tick").count() == 0
+        g.close()
+
+    def test_the_readout_shows_every_curve_at_the_pointers_time(self, page):
+        pg, _, _ = page
+        g = self._open(pg, {"observation": ["temperature", "wind-speed"]})
+        self._drawn(g, 2)
+        assert g.evaluate("document.getElementById('graph')._fullLayout.hovermode") == "x unified"
+        g.mouse.move(450, 250); g.mouse.move(455, 252)
+        g.wait_for_selector(".hoverlayer .legend", timeout=5000)
+        text = g.evaluate("document.querySelector('.hoverlayer').textContent")       # (SVG: no innerText)
+        assert "°F" in text and "mph" in text and re.search(r"(Sun|Mon|Tue|Wed|Thu|Fri|Sat) \w{3} \d+, \d+:\d\d [AP]M", text), text
+        g.close()
+
+    def test_a_now_line_marks_the_present_when_the_forecast_spans_it(self, page):
+        pg, _, _ = page
+        g = self._open(pg, {"observation": ["temperature"]})
+        self._drawn(g, 1)
+        lay = g.evaluate("(() => { const l = document.getElementById('graph').layout; return {shapes: l.shapes, notes: l.annotations.map(a => a.text)} })()")
+        assert len(lay["shapes"]) == 1 and lay["shapes"][0]["line"]["dash"] == "dot" and "Now" in lay["notes"]
+        g.close()
+
+    def test_it_says_it_is_loading_then_gets_out_of_the_way(self, page):
+        pg, _, _ = page
+        held = []
+        g = self._open(pg, {"observation": ["temperature"]}, route=lambda r: held.append(r))
+        g.wait_for_selector("#status:not([hidden])", timeout=10000)
+        assert "Loading" in g.inner_text("#status")
+        for r in held:
+            r.fallback()
+        self._drawn(g, 1)
+        assert g.locator("#status").is_hidden() and g.errors == []
+        g.close()
+
+    def test_a_failed_load_offers_a_retry_that_works(self, page):
+        pg, _, _ = page
+        calls = []
+        def route(r):
+            calls.append(1)
+            if len(calls) == 1:
+                return r.fulfill(status=503, body="down")
+            return r.fallback()
+        g = self._open(pg, {"observation": ["temperature"]}, route=route)
+        g.wait_for_selector("#status button", timeout=10000)
+        assert "Couldn't load" in g.inner_text("#status")
+        g.click("#status button")
+        self._drawn(g, 1)
+        assert g.locator("#status").is_hidden() and g.errors == []
+        g.close()
+
+    def test_the_toolbar_has_no_logo_and_no_select_tools(self, page):
+        pg, _, _ = page
+        g = self._open(pg, {"observation": ["temperature"]})
+        self._drawn(g, 1)
+        g.mouse.move(450, 250)
+        g.wait_for_selector(".modebar", timeout=5000)
+        assert g.locator(".modebar a[href*='plotly']").count() == 0
+        assert g.locator(".modebar-btn[data-attr='dragmode'][data-val='select'], .modebar-btn[data-val='lasso']").count() == 0
+        assert g.locator(".modebar-btn[data-val='zoom']").count() == 1                     # (zoom and pan stay)
+        g.close()
+
+    def test_dark_mode_still_turns_the_whole_graph_dark(self, page):
+        """(Dark mode inverts the plot's colours, so the plot must paint its own light background to be inverted.)"""
+        pg, _, _ = page
+        g = self._open(pg, {"observation": ["temperature"]})
+        self._drawn(g, 1)
+        g.close()
+        import json as _json
+        from urllib.parse import quote
+        g = pg.context.new_page()
+        g.goto(self.BASE + quote(_json.dumps({"observation": ["temperature"]})) + "&dark_mode=true")
+        self._drawn(g, 1)
+        g.wait_for_timeout(300)
+        # the colour the plot's background is PAINTED, after the page's inversion filter
+        r, gr, b = g.evaluate("""() => { const bg = document.querySelector('.main-svg .bg') || document.querySelector('.main-svg rect')
+            const c = getComputedStyle(bg).fill.match(/\\d+(\\.\\d+)?/g).slice(0, 3).map(Number)
+            const f = getComputedStyle(document.querySelector('.plot-container')).filter
+            const inv = Number((f.match(/invert\\(([\\d.]+)/) || [0, 0])[1])
+            return c.map(v => v * (1 - inv) + (255 - v) * inv) }""")
+        assert r + gr + b < 3 * 128, (r, gr, b)                                              # dark, not white
+        g.close()

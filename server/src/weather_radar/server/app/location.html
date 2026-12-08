@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>Location overview</title>
   <style>
     :root {
@@ -22,6 +22,7 @@
       --shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
     }
     * { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
     body { margin: 0; font-family: -apple-system, system-ui, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
     a { color: var(--accent); }
     .wrap { max-width: 1100px; margin: 0 auto; padding: 0 20px 36px; }
@@ -72,7 +73,6 @@
     .hr .tp { font-weight: 700; font-size: 16px; }
     .hr .pr { color: var(--rain); font-size: 12px; min-height: 15px; }
     .hr .w { color: var(--muted); font-size: 12px; }
-    .hr.midnight { background: var(--soft); }                    /* (the first hour of each new day) */
 
     .chart { position: relative; padding: 10px 12px 6px; margin-top: 12px; }
     .chart h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; color: var(--muted); }
@@ -86,10 +86,27 @@
     .tip b { display: block; margin-bottom: 1px; }
     .axis text { fill: var(--muted); font-size: 11px; }
 
-    .days { display: grid; }
+    .days { display: grid; grid-template-columns: minmax(0, 1fr); overflow: hidden; }   /* (minmax: a wide hour strip must scroll, not widen the rows) */
+    .days .dayItem { min-width: 0; border-bottom: 1px solid var(--line); }
+    .days .dayItem:last-child { border-bottom: 0; }
     .days .day { display: grid; grid-template-columns: 74px 150px minmax(150px, 1.4fr) minmax(120px, 1fr) minmax(130px, 1fr); gap: 6px 14px;
-           align-items: center; padding: 11px 16px; border-bottom: 1px solid var(--line); font-size: 14px; }
-    .days .day:last-child { border-bottom: 0; }
+           align-items: center; padding: 11px 16px; font-size: 14px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    .days .day:hover { background: var(--soft); }
+    .days .day:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .days .day .dn::before { content: "\25B8"; display: inline-block; width: 12px; margin-right: 2px; font-size: 11px; color: var(--muted); }
+    .days .day[aria-expanded="true"] .dn::before { transform: rotate(90deg); }
+    /* open/close: the panel's row grows from 0fr to 1fr (so it animates to its natural height); closed, it is
+       invisible and unfocusable once the collapse has finished */
+    .days .hours { display: grid; grid-template-rows: 0fr; visibility: hidden; background: var(--soft);
+                   transition: grid-template-rows .26s ease, visibility 0s linear .26s; }
+    .days .hours.open { grid-template-rows: 1fr; visibility: visible; transition: grid-template-rows .26s ease, visibility 0s; }
+    .days .hours > .inner { min-height: 0; overflow: hidden; border-top: 1px solid transparent; transition: border-color .26s ease; }
+    .days .hours.open > .inner { border-top-color: var(--line); }
+    .days .day .dn::before { transition: transform .26s ease; }
+    @media (prefers-reduced-motion: reduce) { .days .hours, .days .hours.open, .days .hours > .inner, .days .day .dn::before { transition: none; } }
+    .days .hours .strip { padding: 8px 6px; }
+    .days .hours .none { padding: 12px 16px; color: var(--muted); font-size: 13px; }
+    h2 .hint { font-size: 12px; font-weight: 400; color: var(--muted); margin-left: 8px; }
     .days .day .dn { font-weight: 700; } .days .day .dd { color: var(--muted); font-size: 12px; }
     .days .day .cd { display: flex; align-items: center; gap: 8px; }
     .days .day .cd span.ic { font-size: 22px; }
@@ -101,7 +118,6 @@
     .days .day .sun { color: var(--muted); font-size: 12px; }
     .days .day.partial .dn::after { content: " (part)"; color: var(--muted); font-weight: 400; font-size: 11px; }
 
-    .air { padding: 16px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
     footer { color: var(--muted); font-size: 12px; margin-top: 28px; line-height: 1.5; }
     .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     @media (max-width: 760px) {
@@ -109,6 +125,37 @@
       .days .day { grid-template-columns: 62px 1fr; }
       .days .day .rng, .days .day .pp, .days .day .ww, .days .day .sun { grid-column: 1 / -1; }
       .hero .temp { font-size: 54px; }
+    }
+    /* phones: tighter gutters (respecting notches), two-up stats, bigger touch targets, smaller charts */
+    @media (max-width: 600px) {
+      .wrap { padding: 0 max(12px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+      header { padding: max(14px, env(safe-area-inset-top)) 0 4px; }
+      header h1 { font-size: 20px; overflow-wrap: anywhere; }
+      h2 { margin: 20px 0 8px; }
+      .card { border-radius: 12px; }
+      .hero { padding: 14px; gap: 14px; }
+      .hero .icon { font-size: 44px; }
+      .hero .temp { font-size: 48px; } .hero .temp small { font-size: 22px; }
+      .hero .cond { font-size: 18px; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .stat { padding: 8px 10px; min-height: 0; }
+      .stat .v { font-size: 16px; overflow-wrap: anywhere; }
+      .notable { grid-template-columns: 1fr; }
+      .note { padding: 10px 12px 10px 10px; }
+      .strip { padding: 6px 2px; scroll-padding-left: 2px; }
+      .hr { flex-basis: 60px; font-size: 12px; }
+      .chart { padding: 8px 8px 4px; }
+      .days .day { padding: 10px 12px; gap: 4px 10px; }
+      .days .day > * { min-width: 0; }
+        button.retry { display: block; margin: 10px 0 0; min-height: 44px; padding: 8px 18px; }
+      footer { font-size: 12px; }
+    }
+    @media (max-width: 360px) {
+      .stats { grid-template-columns: minmax(0, 1fr); }
+    }
+    /* touch devices: hourly strip scrolls sideways without dragging the page; the sideways chart drag is the readout */
+    @media (pointer: coarse) {
+      .strip { -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }
     }
   </style>
 </head>
@@ -122,16 +169,14 @@
     <main id="content" hidden>
       <section class="card hero" id="hero" aria-label="Current conditions"></section>
       <section aria-labelledby="hNotable"><h2 id="hNotable">Worth knowing</h2><div id="notable" class="notable"></div></section>
+      <section aria-labelledby="hDays"><h2 id="hDays">Day by day<span class="hint">Select a day for its hours</span></h2><div class="card days" id="daily"></div></section>
       <section aria-labelledby="hHours">
-        <h2 id="hHours">Next 48 hours</h2>
-        <div class="card strip" id="hourly" role="list" tabindex="0" aria-label="Hour by hour, scroll sideways"></div>
-        <div class="card chart" id="chartTemp"></div>
+        <h2 id="hHours">Temperature and wind</h2>
+        <div class="card chart" id="chartTemp" style="margin-top:0"></div>
         <div class="card chart" id="chartWind"></div>
       </section>
-      <section aria-labelledby="hDays"><h2 id="hDays">Day by day</h2><div class="card days" id="daily"></div></section>
       <section aria-labelledby="hAir" id="airSection" hidden>
         <h2 id="hAir">Air quality</h2>
-        <div class="card air" id="air"></div>
         <div class="card chart" id="chartAir"></div>
       </section>
       <footer id="footnote"></footer>
@@ -264,8 +309,9 @@
       out.push(stat("Visibility", val(n.vis === null ? "—" : `${n.vis >= 10 ? "10+" : num(n.vis, n.vis < 1 ? 2 : 1)} mi`)));
       out.push(stat("Precipitation", val(n.ptype ? `${n.condition}` : "None"), n.ptype ? `${inches(n.precip)}/hr${n.snow > 0 ? `, ${num(n.snow, 1)} in snow/hr` : ""}` : ""));
       if (air) {
-        const badge = h("span", { class: "aqi", text: `${num(air.aqi)}`, style: `background:${aqiColor(air.aqi)};color:${aqiText(air.aqi)}` });
-        out.push(stat("Air quality", h("div", { class: "v" }, badge), air.category));
+        const tile = (name, a) => out.push(stat(name, h("div", { class: "v" }, h("span", { class: "aqi", text: `${num(a.aqi)}`, style: `background:${aqiColor(a.aqi)};color:${aqiText(a.aqi)}` })), a.category));
+        if (air.pm25) tile("PM2.5", air.pm25);
+        if (air.ozone) tile("Ozone", air.ozone);
       }
       if (today && today.sunrise) out.push(stat("Sunrise", val(at(fmt.clock, today.sunrise)), today.sunset ? `Sunset ${at(fmt.clock, today.sunset)}` : ""));
       return out;
@@ -295,20 +341,23 @@
       }
     }
 
-    function renderHourly(d) {
-      const root = document.getElementById("hourly");
-      root.replaceChildren();
-      d.hourly.slice(0, 48).forEach((x, i) => {
-        const midnight = at(fmt.hour, x.t) === "12 AM";
-        root.append(h("div", { class: `hr${midnight ? " midnight" : ""}`, role: "listitem" },
-          h("div", { class: "t", text: i === 0 ? "Now" : midnight ? at(fmt.dow, x.t) : at(fmt.hour, x.t) }),
+    // One day's hours as a sideways-scrolling strip. `firstT` is the first hour of the whole forecast (labelled "Now").
+    function hourStrip(hours, firstT, label) {
+      const strip = h("div", { class: "strip", role: "list", tabindex: "0", "aria-label": `${label}, hour by hour, scroll sideways` });
+      for (const x of hours) {
+        strip.append(h("div", { class: "hr", role: "listitem" },
+          h("div", { class: "t", text: x.t === firstT ? "Now" : at(fmt.hour, x.t) }),
           h("div", { class: "ic", "aria-hidden": "true", text: ICONS[x.icon] || "" }),
           h("div", { class: "tp", text: x.temp === null ? "—" : `${num(x.temp)}°` }),
           h("div", { class: "pr", text: x.precip > 0.004 ? inches(x.precip) : "" }),
-          h("div", { class: "w", text: x.wind === null ? "" : `${num(x.wind)} mph${x.compass ? " " + x.compass : ""}` }),
+          h("div", { class: "w" }, x.wind === null ? "" : h("div", { text: `${num(x.wind)} mph` }),   // (the direction always on its own line)
+            x.wind === null || !x.compass ? null : h("div", { class: "wd", text: x.compass })),
           h("span", { class: "sr", text: `${x.condition || ""}` })));
-      });
+      }
+      return strip;
     }
+
+    const OPEN_DAYS = new Set();                      // the days the viewer has opened (kept across the periodic refresh)
 
     function renderDaily(d) {
       const root = document.getElementById("daily");
@@ -319,7 +368,9 @@
         const mid = x.start + 12 * 3600;
         const rain = x.snow > 0.05 ? `${num(x.snow, 1)} in snow${x.precip > 0.004 ? ` · ${inches(x.precip)} liquid` : ""}` : (x.precip > 0.004 ? `${inches(x.precip)} rain` : "Dry");
         const fillLeft = x.low === null ? 0 : ((x.low - gMin) / span) * 100, fillWidth = x.low === null ? 0 : Math.max(((x.high - x.low) / span) * 100, 3);
-        root.append(h("div", { class: `day${x.partial_start || x.partial_end ? " partial" : ""}`, "data-date": x.date },
+        const open = OPEN_DAYS.has(x.date), panelId = `hrs-${x.date}`;
+        const row = h("div", { class: `day${i > 0 && (x.partial_start || x.partial_end) ? " partial" : ""}`, "data-date": x.date,
+                               role: "button", tabindex: "0", "aria-expanded": open ? "true" : "false", "aria-controls": panelId },
           h("div", {}, h("div", { class: "dn", text: i === 0 ? "Today" : at(fmt.dow, mid) }), h("div", { class: "dd", text: at(fmt.date, mid) })),
           h("div", { class: "cd" }, h("span", { class: "ic", "aria-hidden": "true", text: ICONS[x.icon] || "" }), h("span", { text: x.condition || "—" })),
           h("div", { class: "rng" }, h("span", { class: "lo", text: x.low === null ? "—" : `${num(x.low)}°` }),
@@ -327,22 +378,26 @@
             h("span", { class: "hi", text: x.high === null ? "—" : `${num(x.high)}°` })),
           h("div", { class: "pp", text: rain }),
           h("div", { class: "ww" }, x.wind_max === null ? "" : `Wind ${num(x.wind_max)} mph${x.compass ? " " + x.compass : ""}${x.gust_max !== null && x.gust_max > x.wind_max + 1 ? `, gusts ${num(x.gust_max)}` : ""}`,
-            x.sunrise ? h("div", { class: "sun", text: `☀ ${at(fmt.clock, x.sunrise)} – ${x.sunset ? at(fmt.clock, x.sunset) : "—"}` }) : null)));
+            x.sunrise ? h("div", { class: "sun", text: `☀ ${at(fmt.clock, x.sunrise)} – ${x.sunset ? at(fmt.clock, x.sunset) : "—"}` }) : null));
+        const label = i === 0 ? "Today" : `${at(fmt.dow, mid)} ${at(fmt.date, mid)}`;
+        const todays = d.hourly.filter((hr) => hr.t >= x.start && hr.t < x.end);
+        const panel = h("div", { class: `hours${open ? " open" : ""}`, id: panelId },
+          h("div", { class: "inner" },
+            todays.length ? hourStrip(todays, d.hourly[0].t, label) : h("div", { class: "none", text: "No hourly detail for this day." })));
+        const toggle = () => {                         // select a day to show its hours; again to hide them
+          const show = !panel.classList.contains("open");
+          panel.classList.toggle("open", show);
+          row.setAttribute("aria-expanded", show ? "true" : "false");
+          if (show) OPEN_DAYS.add(x.date); else OPEN_DAYS.delete(x.date);
+        };
+        row.addEventListener("click", toggle);
+        row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(); } });
+        root.append(h("div", { class: "dayItem" }, row, panel));
       });
     }
 
-    function renderAir(d) {
-      const sec = document.getElementById("airSection"), root = document.getElementById("air");
-      const has = d.air && d.hourly.some((x) => x.aqi !== null);
-      sec.hidden = !has;
-      if (!has) return;
-      root.replaceChildren();
-      for (const [key, name] of [["pm25", "Fine particles (PM2.5)"], ["ozone", "Ozone"]]) {
-        const a = d.air[key];
-        if (!a) continue;
-        root.append(h("div", {}, h("div", { class: "stat k", text: name, style: "background:none;padding:0;min-height:0" }),
-          h("div", { style: "display:flex;gap:8px;align-items:center" }, h("span", { class: "aqi", text: num(a.aqi), style: `background:${aqiColor(a.aqi)};color:${aqiText(a.aqi)}` }), h("span", { text: a.category }))));
-      }
+    function renderAir(d) {                                  // (the section is just the chart; it is hidden when there is no air data)
+      document.getElementById("airSection").hidden = !(d.air && d.hourly.some((x) => x.aqi !== null));
     }
 
     // ---- charts: hand-drawn SVG sized to the box, with a hover/keyboard readout ----
@@ -366,14 +421,30 @@
       const legend = h("div", { class: "legend" }, ...lines.map((l) => h("span", {}, h("i", { style: `background:${l.color}` }), l.label)),
         spec.bars && hours.some((x) => x[spec.bars.key] > 0) ? h("span", {}, h("i", { class: "bar", style: `background:${spec.bars.color}` }), spec.bars.label) : null);
       const tip = h("div", { class: "tip", role: "presentation" });
-      const W = Math.max(host.clientWidth - 24, 300), H = 210, L = 40, R = 10, T = 8, B = 26, pw = W - L - R, ph = H - T - B;
+      const narrow = host.clientWidth < 420;                 // phones: less padding, a shorter plot, no clipping at 320px
+      const W = Math.max(host.clientWidth - (narrow ? 16 : 24), 240), H = narrow ? 180 : 210, L = narrow ? 34 : 40, R = 10, T = 8, B = 26, pw = W - L - R, ph = H - T - B;
       const svg = s("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0", "aria-label": spec.summary(hours) });
       let lo = Infinity, hi = -Infinity;
-      for (const l of lines) for (const x of hours) if (x[l.key] !== null) { lo = Math.min(lo, x[l.key]); hi = Math.max(hi, x[l.key]); }
+      const t0 = hours[0].t, t1 = hours[hours.length - 1].t || t0 + 1;
+      // What each line is DRAWN from: the fine-step curve when the server sent one (clipped to the chart), else the hourly
+      // points. The readout below still snaps to the hours.
+      const trace = {};
+      for (const l of lines) {
+        const c = spec.curves && spec.curves[l.key];
+        trace[l.key] = c && c.length > 1 ? c.filter((p) => p[0] >= t0 && p[0] <= t1).map((p) => ({ t: p[0], v: p[1] }))
+                                         : hours.filter((x) => x[l.key] !== null).map((x) => ({ t: x.t, v: x[l.key] }));
+        for (const p of trace[l.key]) { lo = Math.min(lo, p.v); hi = Math.max(hi, p.v); }
+      }
+      // a line's height at a time, read off its drawn curve (so the readout dot sits ON the line)
+      const onLine = (l, t) => {
+        const a = trace[l.key]; if (!a.length) return null;
+        let i = 0; while (i < a.length - 1 && a[i + 1].t <= t) i++;
+        const p = a[i], q = a[Math.min(i + 1, a.length - 1)];
+        return q.t > p.t && t > p.t ? p.v + (q.v - p.v) * Math.min(1, (t - p.t) / (q.t - p.t)) : p.v;
+      };
       if (spec.zero) lo = Math.min(lo, 0);
       const step = niceStep((hi - lo) || 1, 4);
       lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
-      const t0 = hours[0].t, t1 = hours[hours.length - 1].t || t0 + 1;
       const X = (t) => L + ((t - t0) / ((t1 - t0) || 1)) * pw, Y = (v) => T + ph - ((v - lo) / ((hi - lo) || 1)) * ph;
       const axis = s("g", { class: "axis" });
       for (let v = lo; v <= hi + step / 2; v += step) {
@@ -394,8 +465,8 @@
         }
       }
       for (const l of lines) {
-        let d = "", pen = false;
-        for (const x of hours) { if (x[l.key] === null) { pen = false; continue; } d += `${pen ? "L" : "M"}${X(x.t).toFixed(1)},${Y(x[l.key]).toFixed(1)}`; pen = true; }
+        let d = "";
+        trace[l.key].forEach((p, i) => { d += `${i ? "L" : "M"}${X(p.t).toFixed(1)},${Y(p.v).toFixed(1)}`; });
         svg.append(s("path", { d, fill: "none", stroke: l.color, "stroke-width": 2, "stroke-linejoin": "round", ...(l.dash ? { "stroke-dasharray": l.dash } : {}) }));
       }
       const guide = s("line", { y1: T, y2: T + ph, stroke: "currentColor", "stroke-opacity": 0.5, visibility: "hidden" });
@@ -406,7 +477,7 @@
         i = Math.max(0, Math.min(hours.length - 1, i)); cur = i;
         const x = hours[i];
         guide.setAttribute("x1", X(x.t)); guide.setAttribute("x2", X(x.t)); guide.setAttribute("visibility", "visible");
-        lines.forEach((l, k) => { const dot = dots[k]; if (x[l.key] === null) { dot.setAttribute("visibility", "hidden"); return; } dot.setAttribute("cx", X(x.t)); dot.setAttribute("cy", Y(x[l.key])); dot.setAttribute("visibility", "visible"); });
+        lines.forEach((l, k) => { const dot = dots[k], v = x[l.key] === null ? null : onLine(l, x.t); if (v === null) { dot.setAttribute("visibility", "hidden"); return; } dot.setAttribute("cx", X(x.t)); dot.setAttribute("cy", Y(v)); dot.setAttribute("visibility", "visible"); });
         tip.replaceChildren(h("b", { text: at(fmt.dowHour, x.t) }), ...spec.tip(x).map((t) => h("div", { text: t })));
         tip.style.display = "block";
         const left = X(x.t) + 12, w = tip.offsetWidth;
@@ -437,7 +508,7 @@
         tip: (x) => [`Wind ${num(x.wind)} mph${x.compass ? " from the " + x.compass : ""}`, `Gusts ${num(x.gust)} mph`],
         summary: (hs) => `Wind speed up to ${num(Math.max(...hs.map((x) => x.wind).filter((v) => v !== null)))} miles per hour over the forecast. Use the arrow keys to read each hour.` });
       drawChart(document.getElementById("chartAir"), hours.filter((x) => x.aqi !== null), d.daily, {
-        title: "Air quality index", zero: true, lines: [{ key: "pm25", label: "PM2.5", color: "var(--temp)" }, { key: "ozone", label: "Ozone", color: "var(--gust)" }],
+        title: "Air quality index", zero: true, curves: d.curves, lines: [{ key: "pm25", label: "PM2.5", color: "var(--temp)" }, { key: "ozone", label: "Ozone", color: "var(--gust)" }],
         tip: (x) => [`PM2.5 ${num(x.pm25)}, ozone ${num(x.ozone)}`], summary: () => "Air quality index over the next days. Use the arrow keys to read each hour." });
     }
 
@@ -483,7 +554,7 @@
         return;
       }
       msg.hidden = true; content.hidden = false;
-      renderHero(data); renderNotable(data); renderHourly(data); renderDaily(data); renderAir(data); renderFootnote(data);
+      renderHero(data); renderNotable(data); renderDaily(data); renderAir(data); renderFootnote(data);
       renderCharts(data);
     }
 
@@ -491,8 +562,14 @@
     document.title = (LOCATION_NAME ? LOCATION_NAME + " — " : "") + "Location overview";
     load(true);
     setInterval(() => { if (!document.hidden) load(false); }, REFRESH_MS);
-    let resizeTimer = null;
-    window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => LAST && renderCharts(LAST), 150); });
+    // Redraw the charts when the WIDTH changes (rotation, window resize). Phones also fire "resize" as the address bar
+    // shows/hides while scrolling; redrawing then would flicker the charts and drop a readout the user is holding.
+    let resizeTimer = null, lastWidth = window.innerWidth;
+    window.addEventListener("resize", () => {
+      if (window.innerWidth === lastWidth) return;
+      lastWidth = window.innerWidth;
+      clearTimeout(resizeTimer); resizeTimer = setTimeout(() => LAST && renderCharts(LAST), 150);
+    });
   </script>
 </body>
 </html>

@@ -11,8 +11,11 @@ MAP = "http://h/map/models/temperature/?lat=48.1&lon=-116.4&width=200&height=180
 def test_a_location_url_keeps_every_series_its_page_reads_warm():
     got = pointseries.targets_for_url("http://h/location/?lat=47.67&lon=-116.78&name=Home&theme=dark")
     assert {(k, a) for k, a, *_ in got} == set(pointseries.OUTLOOK_SOURCES.values())
-    assert all((la, lo, dt) == (47.67, -116.78, pointseries.OUTLOOK_STEP) for _k, _a, la, lo, dt in got)
-    assert len(got) == len(pointseries.OUTLOOK_SOURCES) == 14
+    assert all((la, lo) == (47.67, -116.78) for _k, _a, la, lo, _dt in got)
+    # (the weather and air series hourly; the air-quality chart's smooth curve at a finer step, as well)
+    assert {(a, dt) for _k, a, _la, _lo, dt in got if dt != pointseries.OUTLOOK_STEP} == \
+        {("pm25", pointseries.OUTLOOK_CURVE_STEP), ("ozone", pointseries.OUTLOOK_CURVE_STEP)}
+    assert len(got) == len(pointseries.OUTLOOK_SOURCES) + len(pointseries.OUTLOOK_CURVES) == 16
 
 
 def test_the_location_targets_are_exactly_what_the_page_fetches():
@@ -56,4 +59,4 @@ def test_warm_url_warms_each_location_series_once(monkeypatch):
     seen = []
     monkeypatch.setattr(pointseries, "warm", lambda *t: seen.append(t) or "built")
     counts = pointseries.warm_url("http://h/location/?lat=47.67&lon=-116.78")
-    assert counts == {"built": 14} and len(set(seen)) == 14
+    assert counts == {"built": 16} and len(set(seen)) == 16

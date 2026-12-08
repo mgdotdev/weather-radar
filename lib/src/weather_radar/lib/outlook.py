@@ -196,7 +196,7 @@ def build(series, lat, lon, now, tz=None):
     base = S.get("temperature") or next((S[k] for k in wanted if k in S), None)
     if base is None:
         return {"available": False, "meta": meta, "window": None, "now": None, "air": None, "hourly": [],
-                "daily": [], "notable": []}
+                "daily": [], "notable": [], "curves": {}}
 
     first = int(math.ceil(base.start / HOUR)) * HOUR
     last = int(math.floor(base.end / HOUR)) * HOUR
@@ -255,6 +255,19 @@ def build(series, lat, lon, now, tz=None):
     out["air"] = _air(out["now"])
     out["daily"] = _daily(recs, S, lat, lon, now, zone)
     out["notable"] = _notable(upcoming, out["daily"], zone)
+    out["curves"] = _curves(S, upcoming[0]["t"] if upcoming else first, last)
+    return out
+
+
+def _curves(S, start, end):
+    """{"pm25": [[t, v], ...], "ozone": [...]}: the air-quality splines at a fine step (the series
+    "pm25-curve" / "ozone-curve"), from `start` to `end`, one decimal. Only for DRAWING a smooth chart; readouts
+    use the hourly values. A pollutant with no fine series is left out (the chart then joins its hourly points)."""
+    out = {}
+    for key in ("pm25", "ozone"):
+        s = S.get(key + "-curve")
+        if s:
+            out[key] = [[int(t), round(v, 1)] for t, v in zip(s.t, s.v) if start <= t <= end]
     return out
 
 

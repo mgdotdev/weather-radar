@@ -203,6 +203,9 @@ def _outlook(query):
         series[name] = [(t, _value(spec, lat, lon, t, start)) for t in times]
     series["wind-u"] = [(t, _wind(lat, lon, t, start)[0]) for t in times]
     series["wind-v"] = [(t, _wind(lat, lon, t, start)[1]) for t in times]
+    for name in ("pm25", "ozone"):                 # (the air-quality chart's fine-step curve)
+        spec = _spec(name)
+        series[name + "-curve"] = [(t, _value(spec, lat, lon, t, start)) for t in range(start, end + 1, 300)]
     return _json(outlook.build(series, lat, lon, time.time(), query.get("tz") or None))
 
 
