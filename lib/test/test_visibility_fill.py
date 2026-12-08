@@ -44,6 +44,15 @@ def test_an_accumulation_still_counts_a_fill_hour_as_nothing_fallen():
     assert float(sp(10800)) == pytest.approx(3.0)
 
 
+def test_air_quality_series_rounded_differently_are_not_served(monkeypatch):
+    from weather_radar.lib import aqi
+    two = seriescache.path_for("aqi", "pm25", 45.0, -117.0, 900)
+    tmp = seriescache.path_for("observation", "temperature", 45.0, -117.0, 900)
+    monkeypatch.setattr(aqi, "SERIES_DECIMALS", 1)
+    assert seriescache.path_for("aqi", "pm25", 45.0, -117.0, 900) != two
+    assert seriescache.path_for("observation", "temperature", 45.0, -117.0, 900) == tmp
+
+
 def test_old_visibility_series_and_bundles_are_not_served_but_the_rest_keep_their_keys(monkeypatch):
     from weather_radar.server import bundle
     a = seriescache.path_for("observation", "visibility", 45.0, -117.0, 3600)

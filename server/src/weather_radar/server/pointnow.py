@@ -70,7 +70,8 @@ def _blend_nbm(fit, lat, lon, times):
 
 def _blend_aqi(fit, lat, lon, times):
     """[(t, AQI)] at `times`, blended exactly as _aqi_point_series blends the whole series (clamped >= 0 per
-    point, one decimal)."""
+    point, aqi.SERIES_DECIMALS decimals)."""
+    from weather_radar.lib import aqi
     from weather_radar.server.api.models import _IDW_K, _IDW_EPS
     near = sorted(((((p[1] - lat) ** 2 + (p[0] - lon) ** 2), sp)
                    for p, sp in zip(fit["points"], fit["splines"]) if sp is not None), key=lambda t: t[0])[:_IDW_K]
@@ -84,7 +85,7 @@ def _blend_aqi(fit, lat, lon, times):
         for w, (_d2, sp) in zip(weights, near):
             y = float(sp(t))
             num += w * (y if y > 0 else 0.0)
-        out.append((float(t), round(num / wsum, 1)))
+        out.append((float(t), round(num / wsum, aqi.SERIES_DECIMALS)))
     return out
 
 

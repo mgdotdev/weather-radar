@@ -346,13 +346,28 @@ def test_on_touch_sliding_reads_out_the_hours_and_holding_then_sliding_makes_a_s
     seen = tip()
     _touch(pg, cdp, "touchEnd", 0, 0)
     assert "°F" in seen and " – " not in seen and pg.evaluate(sel) == "hidden"
-    # hold still, then slide: a span
+    # hold still: nothing changes, however long, and a little jitter doesn't start anything either
+    snap = "document.querySelector('#chartTemp').innerHTML"
     _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.3, y)
+    pg.wait_for_timeout(100)
+    pressed = pg.evaluate(snap)
     pg.wait_for_timeout(700)
+    _touch(pg, cdp, "touchMove", box["x"] + box["width"] * 0.3 + 2, y)
+    assert pg.evaluate(snap) == pressed and pg.evaluate(sel) == "hidden"
+    # ... then slide: the span appears, from where the finger went down
     for k in range(1, 8):
         _touch(pg, cdp, "touchMove", box["x"] + box["width"] * (0.3 + 0.04 * k), y)
+    assert pg.evaluate(sel) == "visible"
+    left = pg.evaluate("+document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('x')")
+    assert abs(left - box["width"] * 0.3) < 4
     _touch(pg, cdp, "touchEnd", 0, 0)
     assert " – " in tip() and pg.evaluate(sel) == "visible"
+    # a hold released without moving is nothing: no span, no zoom
+    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.8, y)
+    pg.wait_for_timeout(700)
+    _touch(pg, cdp, "touchEnd", 0, 0)
+    pg.wait_for_timeout(400)
+    assert pg.evaluate(sel) == "visible" and pg.evaluate("document.querySelector('#chartTemp').dataset.zoomed") == ""
     # one tap inside it zooms; a double tap zooms out
     _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.44, y); _touch(pg, cdp, "touchEnd", 0, 0)
     pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
@@ -604,11 +619,37 @@ def test_a_stale_window_shows_the_days_but_not_a_made_up_current_temperature(ope
 
 # --- the air-quality curve ------------------------------------------------------------------------------
 
-def test_the_air_quality_curve_is_asked_for_at_a_fine_step_and_the_readings_at_the_hour():
+def test_the_charted_curves_are_asked_for_at_a_fine_step_and_the_readings_at_the_hour():
     asked = []
     pointseries.outlook_series(LAT, LON, fetch=lambda kind, attr, lat, lon, dt: asked.append((attr, dt)) or _collection(attr, [1.0]))
-    assert ("pm25", 3600) in asked and ("pm25", 300) in asked and ("ozone", 300) in asked
-    assert ("temperature", 300) not in asked
+    for attr in ("temperature", "apparent-temperature", "wind-speed", "wind-gust", "pm25", "ozone"):
+        assert (attr, 3600) in asked and (attr, 900) in asked, attr                 # (hourly, and every 15 min)
+    assert ("dewpoint", 900) not in asked and ("wind-u", 900) not in asked          # (not charted)
+
+
+def test_the_outlook_carries_each_charted_lines_curve_under_its_lines_key_and_gusts_stay_above_the_wind():
+    from weather_radar.lib import outlook
+    t0 = 1_800_000_000 - 1_800_000_000 % 3600
+    hourly = [(t0 + i * 3600, 40.0 + i) for i in range(24)]
+    fine = lambda f: [(t0 + i * 300, f(i)) for i in range(12 * 23 + 1)]
+    out = outlook.build({"temperature": hourly, "temperature-curve": fine(lambda i: 40 + i / 12),
+                         "apparent-temperature-curve": fine(lambda i: 35 + i / 12),
+                         "wind-speed-curve": fine(lambda i: 10.0), "wind-gust-curve": fine(lambda i: 9.0 if i % 2 else 14.0)},
+                        LAT, LON, t0 + 600, "UTC")
+    assert set(out["curves"]) == {"temp", "feels", "wind", "gust"}
+    assert all(b[0] - a[0] == 300 for a, b in zip(out["curves"]["temp"], out["curves"]["temp"][1:]))
+    assert min(v for _t, v in out["curves"]["gust"]) == 10.0 and max(v for _t, v in out["curves"]["gust"]) == 14.0
+
+
+def test_the_temperature_and_wind_charts_are_drawn_from_their_curves(open_page):
+    o = open_page()
+    data = _outlook_for(o)
+    assert set(data["curves"]) >= {"temp", "feels", "wind", "gust"}
+    hours = len(data["hourly"])
+    for chart in ("chartTemp", "chartWind"):
+        segs = o.pg.eval_on_selector_all(f"#{chart} svg path[stroke-width='2']", "els => els.map(e => (e.getAttribute('d').match(/L/g) || []).length)")
+        assert len(segs) == 2 and all(n > 3 * hours for n in segs), (chart, segs, hours)   # (15-minute points, not hourly)
+    assert o.errors == []
 
 
 def test_the_outlook_carries_the_air_curve_from_now_to_the_end_of_the_window():
@@ -621,7 +662,7 @@ def test_the_outlook_carries_the_air_curve_from_now_to_the_end_of_the_window():
     assert "ozone" not in out["curves"]
     assert c[0][0] == t0 + 2 * 3600 and c[-1][0] == t0 + 47 * 3600
     assert all(b[0] - a[0] == 300 for a, b in zip(c, c[1:]))                 # a point every five minutes
-    assert all(round(v, 1) == v for _t, v in c)
+    assert all(round(v, 2) == v for _t, v in c) and any(round(v, 1) != v for _t, v in c)    # (to 0.01)
     assert [h["t"] for h in out["hourly"]][0] == t0 + 2 * 3600               # (the readouts stay hourly)
 
 

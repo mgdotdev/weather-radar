@@ -103,11 +103,10 @@ def _aqi_point_series(pollutant, lat, lon, dt):
     """A graph FeatureCollection for one point from the NAQFC air-quality grid:
     the whole forecast window, `dt` apart, each value an inverse-distance blend
     of the nearest lattice points (the SAME blend the map's raster paints, so
-    graph and heatmap agree at the pin), clamped >= 0. Values keep one decimal:
-    rounding to whole AQI turned the smooth spline into a staircase (a 72 h
-    series had 43 distinct values in 569 samples), unlike the temperature
-    graph, which plots floats. Empty features when the grid or pollutant is
-    unavailable."""
+    graph and heatmap agree at the pin), clamped >= 0. Values keep
+    aqi.SERIES_DECIMALS decimals: rounding to whole AQI turned the smooth spline
+    into a staircase (a 72 h series had 43 distinct values in 569 samples). Empty
+    features when the grid or pollutant is unavailable."""
     from weather_radar.lib import aqi
     empty = {"type": "FeatureCollection", "features": []}
     fit = aqi.fit_area_dense(CoordinateArea(MapCoordinate(lat, lon), 1, 1), pollutant)
@@ -131,7 +130,7 @@ def _aqi_point_series(pollutant, lat, lon, dt):
             num += w * (y if y > 0 else 0.0)
         features.append({
             "type": "Feature",
-            "properties": {pollutant: round(num / wsum, 1),
+            "properties": {pollutant: round(num / wsum, aqi.SERIES_DECIMALS),
                            "time": t * 1000, "uom": "AQI"},
             "geometry": {"type": "Point", "coordinates": [lon, lat]},
         })

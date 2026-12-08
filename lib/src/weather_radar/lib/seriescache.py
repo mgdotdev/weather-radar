@@ -57,6 +57,14 @@ def normalize_step(dt):
     return dt if dt > 0 else 3600
 
 
+def _aqi_decimals():
+    try:
+        from .aqi import SERIES_DECIMALS
+        return SERIES_DECIMALS
+    except Exception:
+        return 1
+
+
 def _content_version(attribute):
     try:
         from .nbm import content_version
@@ -74,6 +82,10 @@ def path_for(kind, attribute, lat, lon, dt, root=None):
     cv = _content_version(attribute)
     if cv > 1:                                  # (unlisted attributes keep the keys they had)
         parts.append("c%d" % cv)
+    if str(kind) == "aqi":                      # (entries rounded to another number of decimals are not served)
+        decimals = _aqi_decimals()
+        if decimals != 1:
+            parts.append("d%d" % decimals)
     sig = "|".join(parts)
     name = hashlib.sha256(sig.encode()).hexdigest()[:20] + ".json.gz"
     return os.path.join(root or SERIES_ROOT, name)

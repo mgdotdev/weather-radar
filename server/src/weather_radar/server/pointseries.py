@@ -116,13 +116,17 @@ OUTLOOK_SOURCES = {
     "ozone": ("aqi", "ozone"),
 }
 OUTLOOK_STEP = 3600
-# The air-quality chart DRAWS the spline at this finer step (the page still reads values at the hour): name ->
-# (kind, series attribute). The hourly pm25/ozone above stay the source of the readouts and the badges.
+# The charts DRAW these splines at this finer step (the page still reads values at the hour): name ->
+# (kind, series attribute). The hourly series above stay the source of the readouts, badges and notes.
 OUTLOOK_CURVES = {
+    "temperature-curve": ("observation", "temperature"),
+    "apparent-temperature-curve": ("observation", "apparent-temperature"),
+    "wind-speed-curve": ("observation", "wind-speed"),
+    "wind-gust-curve": ("observation", "wind-gust"),
     "pm25-curve": ("aqi", "pm25"),
     "ozone-curve": ("aqi", "ozone"),
 }
-OUTLOOK_CURVE_STEP = 300
+OUTLOOK_CURVE_STEP = 900      # 15 min: about a pixel apart on a wide chart of the whole forecast (5 min was 3x the data)
 OUTLOOK_WORKERS = 4
 
 

@@ -324,15 +324,24 @@ def build_now(series, lat, lon, now, tz=None, present=None):
     return {"available": True, "meta": meta, "now": full["now"], "air": full["air"], "today": today}
 
 
+# A chart line's key (as in the hourly records) -> the fine-step series it is drawn from.
+CURVES = {"temp": "temperature-curve", "feels": "apparent-temperature-curve", "wind": "wind-speed-curve",
+          "gust": "wind-gust-curve", "pm25": "pm25-curve", "ozone": "ozone-curve"}
+
+
 def _curves(S, start, end):
-    """{"pm25": [[t, v], ...], "ozone": [...]}: the air-quality splines at a fine step (the series
-    "pm25-curve" / "ozone-curve"), from `start` to `end`, one decimal. Only for DRAWING a smooth chart; readouts
-    use the hourly values. A pollutant with no fine series is left out (the chart then joins its hourly points)."""
+    """{"temp": [[t, v], ...], "feels", "wind", "gust", "pm25", "ozone"}: the splines at a fine step (the
+    "...-curve" series, see CURVES), from `start` to `end`, to 0.01. Only for DRAWING smooth charts; readouts
+    use the hourly values. A line with no fine series is left out (the chart then joins its hourly points). The
+    gust is held at or above the wind where both are there, as the hourly records hold it."""
     out = {}
-    for key in ("pm25", "ozone"):
-        s = S.get(key + "-curve")
+    for key, name in CURVES.items():
+        s = S.get(name)
         if s:
-            out[key] = [[int(t), round(v, 1)] for t, v in zip(s.t, s.v) if start <= t <= end]
+            out[key] = [[int(t), round(v, 2)] for t, v in zip(s.t, s.v) if start <= t <= end]
+    if "gust" in out and "wind" in out:
+        wind = {t: v for t, v in out["wind"]}
+        out["gust"] = [[t, max(v, wind[t])] if t in wind else [t, v] for t, v in out["gust"]]
     return out
 
 

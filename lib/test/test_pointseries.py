@@ -250,7 +250,7 @@ class TestAqiPointSeries:
         w = [1 / (x + eps) for x in d]
         want = (w[0] * 40 + w[1] * 60 + w[2] * 500) / sum(w)
         got = m._aqi_point_series("pm25", LAT, LON, 3600)["features"][0]["properties"]["pm25"]
-        assert got == round(want, 1)                        # one decimal, not a whole number
+        assert got == round(want, 2)                        # two decimals, not a whole number
         assert 40 <= got <= 60                              # dominated by the pin's own cell
 
     def test_a_slow_rise_is_smooth_not_a_staircase(self, aqi_fit):

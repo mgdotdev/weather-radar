@@ -88,6 +88,11 @@ POLLUTANTS = {
 # without new endpoints. `_parse_pollutant` maps them back to a base + flag.
 _NOWCAST_SUFFIX = "-nowcast"
 
+# Decimals a point series' AQI keeps (the graph, the location page's readings and its chart curves). They are
+# samples of a smooth spline, so this is how finely it is drawn, not a claim about the data: 0 made a staircase,
+# 1 was still visibly stepped at a 15-minute step. Part of the series-cache key (seriescache.path_for).
+SERIES_DECIMALS = 2
+
 
 def _parse_pollutant(pollutant):
     """Split a public pollutant id into (base, nowcast: bool).

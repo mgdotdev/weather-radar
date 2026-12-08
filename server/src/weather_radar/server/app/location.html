@@ -130,7 +130,7 @@
     /* phones: tighter gutters (respecting notches), two-up stats, bigger touch targets, smaller charts */
     @media (max-width: 600px) {
       .wrap { padding: 0 max(12px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
-      header { padding: max(14px, env(safe-area-inset-top)) 0 4px; }
+      header { padding: max(6px, env(safe-area-inset-top)) 0 2px; }
       header h1 { font-size: 20px; overflow-wrap: anywhere; }
       h2 { margin: 20px 0 8px; }
       .card { border-radius: 12px; }
@@ -605,23 +605,23 @@
       // (a drag must not select the page's text or start the browser's own drag; focus is still given, for the keys)
       svg.addEventListener("mousedown", (ev) => { ev.preventDefault(); svg.focus({ preventScroll: true }); });
       svg.addEventListener("dragstart", (ev) => ev.preventDefault());
-      // Touch: sliding a finger reads out the hours; HOLDING still for a moment and then sliding makes a span. Mouse: a
+      // Touch: sliding a finger reads out the hours; HOLDING still for a moment and then sliding makes a span (the hold
+      // itself shows nothing: the span appears, from where the finger went down, once it moves sideways). Mouse: a
       // drag makes a span at once. A tap in the span zooms to it AT ONCE; a second tap soon after (a double tap) zooms
       // all the way out, so a double tap inside a span just flashes in and out. A tap outside lets go of the span.
-      const HOLD_MS = 380, MOVE_PX = 10, DOUBLE_MS = 320;
+      const HOLD_MS = 380, MOVE_PX = 10, SPAN_PX = 6, DOUBLE_MS = 320;
       let holdTimer = null;
       const stopHold = () => { clearTimeout(holdTimer); holdTimer = null; };
       svg.addEventListener("contextmenu", (ev) => ev.preventDefault());                  // (a long press must not open a menu)
-      svg.addEventListener("touchmove", (ev) => { if (drag && drag.on) ev.preventDefault(); }, { passive: false });   // (nor scroll the page while spanning)
+      svg.addEventListener("touchmove", (ev) => { if (drag && (drag.on || drag.armed)) ev.preventDefault(); }, { passive: false });   // (nor scroll the page while spanning)
       svg.addEventListener("pointerdown", (ev) => {
         const touch = ev.pointerType !== "mouse";
-        drag = { x: ev.clientX, t: timeAt(ev), on: false, touch, scrub: false };
+        drag = { x: ev.clientX, t: timeAt(ev), on: false, touch, scrub: false, armed: false };
         try { svg.setPointerCapture(ev.pointerId); } catch (_) {}
         if (!sel) pick(ev);
         if (touch && spec.range) holdTimer = setTimeout(() => {
           if (!drag || drag.on || drag.scrub) return;
-          drag.on = true; setSel(drag.t, drag.t);                                        // held in place: the span starts here
-          if (navigator.vibrate) navigator.vibrate(12);
+          drag.armed = true;                                // held in place: a sideways move now makes a span from here
         }, HOLD_MS);
       });
       svg.addEventListener("pointermove", (ev) => {
@@ -629,6 +629,7 @@
         const moved = Math.abs(ev.clientX - drag.x);
         if (drag.on) { setSel(drag.t, timeAt(ev)); return; }
         if (drag.touch) {
+          if (drag.armed) { if (moved >= SPAN_PX) { drag.on = true; setSel(drag.t, timeAt(ev)); } return; }
           if (moved >= MOVE_PX) { drag.scrub = true; stopHold(); }
           if (drag.scrub) { if (sel) clearSel(); pick(ev); }
           return;
@@ -639,7 +640,7 @@
         stopHold();
         const was = drag; drag = null;
         if (!was) return;
-        if (was.on || was.scrub) { delete TAPS[host.id]; return; }       // (a span just made, or a finger slid across)
+        if (was.on || was.scrub || was.armed) { delete TAPS[host.id]; return; }   // (a span made, a slide, or just a hold)
         const last = TAPS[host.id];
         if (last && ev.timeStamp - last.at < DOUBLE_MS && Math.abs(ev.clientX - last.x) < 24) { delete TAPS[host.id]; zoomOut(); return; }
         TAPS[host.id] = { at: ev.timeStamp, x: ev.clientX };
@@ -666,7 +667,7 @@
     function renderCharts(d) {
       const hours = d.hourly;
       drawChart(document.getElementById("chartTemp"), hours, d.daily, {
-        title: "Temperature and precipitation", lines: [{ key: "temp", label: "Temperature (°F)", color: "var(--temp)" }, { key: "feels", label: "Feels like (°F)", color: "var(--feels)", dash: "5 4" }],
+        title: "Temperature and precipitation", curves: d.curves, lines: [{ key: "temp", label: "Temperature (°F)", color: "var(--temp)" }, { key: "feels", label: "Feels like (°F)", color: "var(--feels)", dash: "5 4" }],
         bars: [{ key: "precip", label: "Precipitation (in/hr)", color: "var(--rain)" }, { key: "snow", label: "Snowfall (in/hr)", color: "var(--gust)" }],
         tip: (x) => [`${num(x.temp)}°F, feels like ${num(x.feels)}°F`, `${x.condition || ""}`, x.precip > 0.004 ? `${inches(x.precip)}/hr${x.snow > 0.05 ? `, ${num(x.snow, 1)} in snow` : ""}` : "No precipitation"],
         range: ({ a, b, hours: hs }) => {
@@ -681,7 +682,7 @@
         },
         summary: (hs) => `Temperature from ${num(Math.min(...hs.map((x) => x.temp).filter((v) => v !== null)))} to ${num(Math.max(...hs.map((x) => x.temp).filter((v) => v !== null)))} degrees Fahrenheit over the forecast. Use the arrow keys to read each hour, and Shift with the arrows to total a stretch.` });
       drawChart(document.getElementById("chartWind"), hours, d.daily, {
-        title: "Wind", zero: true, arrows: true, lines: [{ key: "wind", label: "Wind (mph)", color: "var(--wind)" }, { key: "gust", label: "Gusts (mph)", color: "var(--gust)", dash: "5 4" }],
+        title: "Wind", zero: true, arrows: true, curves: d.curves, lines: [{ key: "wind", label: "Wind (mph)", color: "var(--wind)" }, { key: "gust", label: "Gusts (mph)", color: "var(--gust)", dash: "5 4" }],
         tip: (x) => [`Wind ${num(x.wind)} mph${x.compass ? " from the " + x.compass : ""}`, `Gusts ${num(x.gust)} mph`],
         range: ({ hours: hs }) => {
           const w = vals(hs, "wind"), g = vals(hs, "gust");

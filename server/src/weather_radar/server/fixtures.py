@@ -199,9 +199,11 @@ def _outlook_series(lat, lon):
         series[name] = [(t, _value(spec, lat, lon, t, start)) for t in times]
     series["wind-u"] = [(t, _wind(lat, lon, t, start)[0]) for t in times]
     series["wind-v"] = [(t, _wind(lat, lon, t, start)[1]) for t in times]
-    for name in ("pm25", "ozone"):                 # (the air-quality chart's fine-step curve)
-        spec = _spec(name)
-        series[name + "-curve"] = [(t, _value(spec, lat, lon, t, start)) for t in range(start, end + 1, 300)]
+    from weather_radar.server import pointseries
+    for name in ("temperature", "apparent-temperature", "wind-speed", "wind-gust", "pm25", "ozone"):
+        spec = _spec(name)                         # (the charts' fine-step curves)
+        series[name + "-curve"] = [(t, _value(spec, lat, lon, t, start))
+                                   for t in range(start, end + 1, pointseries.OUTLOOK_CURVE_STEP)]
     return series
 
 
