@@ -454,7 +454,7 @@
         spec.arrows ? h("span", {}, "Arrows point where the wind blows (up is north)") : null);
       const tip = h("div", { class: "tip", role: "presentation" });
       const narrow = host.clientWidth < 420;                 // phones: less padding, a shorter plot, no clipping at 320px
-      const W = Math.max(host.clientWidth - (narrow ? 16 : 24), 240), H = narrow ? 180 : 210, L = narrow ? 34 : 40, R = 10, T = spec.arrows ? 28 : 8, B = 26, pw = W - L - R, ph = H - T - B;
+      const W = Math.max(host.clientWidth - (narrow ? 16 : 24), 240), H = narrow ? 180 : 210, L = narrow ? 34 : 40, R = 10, T = spec.arrows ? 26 : 8, B = 26, pw = W - L - R, ph = H - T - B;
       const svg = s("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0", "aria-label": spec.summary(hours) });
       let lo = Infinity, hi = -Infinity;
       const t0 = hours[0].t, t1 = hours[hours.length - 1].t || t0 + 1;
@@ -490,14 +490,14 @@
       }
       svg.append(axis);
       if (spec.arrows) {                                     // the way the wind BLOWS (up is north): the opposite of the bearing it comes from
-        const every = Math.max(1, Math.ceil(26 / (pw / Math.max(1, hours.length - 1))));
+        const every = Math.max(1, Math.ceil(23 / (pw / Math.max(1, hours.length - 1))));
         const top = Math.max(1, ...hours.map((x) => x.wind || 0));
         hours.forEach((x, i) => {
           if (i % every || x.from === null || x.from === undefined || x.wind === null) return;
-          const bearing = (x.from + 180) % 360, size = 0.7 + 0.4 * Math.min(1, x.wind / top);       // a stronger wind, a bigger arrow
+          const bearing = (x.from + 180) % 360, size = 0.625 + 0.35 * Math.min(1, x.wind / top);       // a stronger wind, a bigger arrow
           // a filled, notched arrowhead (a compass-needle shape) rather than a stick: tip up, centred on its own middle
           svg.append(s("path", { d: "M0,-9 L5.5,8 L0,4.2 L-5.5,8 Z", fill: "var(--wind)", "fill-opacity": 0.85, stroke: "var(--card)", "stroke-width": 0.8, "stroke-linejoin": "round",
-                                 transform: `translate(${X(x.t).toFixed(1)},${T - 14}) rotate(${bearing.toFixed(0)}) scale(${size.toFixed(2)})`, class: "arrow", "data-bearing": bearing.toFixed(0), "pointer-events": "none" }));
+                                 transform: `translate(${X(x.t).toFixed(1)},${T - 13}) rotate(${bearing.toFixed(0)}) scale(${size.toFixed(2)})`, class: "arrow", "data-bearing": bearing.toFixed(0), "pointer-events": "none" }));
         });
       }
       if (bars.length) {                                     // stacked: each hour's bars sit on top of one another, on one scale
