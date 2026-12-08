@@ -76,7 +76,7 @@
 
     .chart { position: relative; padding: 10px 12px 6px; margin-top: 12px; }
     .chart h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; color: var(--muted); }
-    .chart svg { display: block; width: 100%; overflow: visible; touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+    .chart svg { display: block; width: 100%; overflow: visible; touch-action: pan-y; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
     .chart .tip { -webkit-user-select: none; user-select: none; }
     .chart svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
     .chart .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); padding: 2px 0 4px; }
@@ -215,6 +215,9 @@
     const LOCATION_NAME = {{location_name}};
     const TZ_PARAM = {{time_zone}};
     const THEME = {{theme}};
+    // A hot point's page comes with its forecast already in it: {outlook, now} (see the server's locationcache),
+    // so the first draw needs no request. null: fetch it.
+    const EMBEDDED = {{embedded}};
     const REFRESH_MS = 10 * 60 * 1000;
 
     // ---- theme: light, dark, or follow the device ----
@@ -446,6 +449,7 @@
       ["path", { d: "M0,-5.5 L3.8,4.5 L0,2.2 L-3.8,4.5 Z", fill: "var(--wind)", "stroke-linejoin": "round" }],
     ];
     // spec: { title, unit, lines: [{ key, label, color, dash }], arrows: true | falsy (wind arrows in a band over the plot), bars: [{ key, label, color }] (stacked in order, on one scale), tip(hour) -> [lines], range({a, b, hours}) -> [lines] for a dragged stretch, summary }
+    const TAPS = {};                                     // chart id -> the last tap {at, x} (it outlives a redraw: a zoom rebuilds the chart)
     const ZOOM = {};                                     // chart id -> {a, b}: the stretch it is zoomed to (kept across redraws)
     const MIN_ZOOM = 3 * 3600;                           // the closest a chart zooms in: three hours
     function drawChart(host, allHours, days, spec) {
@@ -574,12 +578,11 @@
         const left = X(x.t) + 12, w = tip.offsetWidth;
         tip.style.left = `${left + w > W ? Math.max(0, X(x.t) - w - 6) : left}px`; tip.style.top = `${T + 28}px`;
       }
-      // Dragging (or Shift+arrows) selects a stretch: it is shaded and summarised in the box. It stays until a tap
-      // outside it, Escape, or leaving the chart with the keyboard. Double-tapping the stretch (or Enter) zooms to it;
-      // double-tapping anywhere else zooms back out.
+      // A span (drawn by pointer, or Shift+arrows) is shaded and summarised in the box. It stays until a tap outside it,
+      // Escape, or leaving the chart with the keyboard. Enter zooms to it; Escape with none zooms back out.
       const selBox = s("rect", { y: T, height: ph, fill: "currentColor", "fill-opacity": 0.1, stroke: "currentColor", "stroke-opacity": 0.35, visibility: "hidden", "pointer-events": "none" });
       svg.append(selBox);
-      let sel = null, drag = null, anchor = -1, lastTap = null;
+      let sel = null, drag = null, anchor = -1;
       const hide = () => { if (sel) return; guide.setAttribute("visibility", "hidden"); dots.forEach((d2) => d2.setAttribute("visibility", "hidden")); tip.style.display = "none"; cur = -1; };
       const clearSel = () => { sel = null; anchor = -1; selBox.setAttribute("visibility", "hidden"); hide(); };
       function setSel(a, b) {
@@ -602,30 +605,48 @@
       // (a drag must not select the page's text or start the browser's own drag; focus is still given, for the keys)
       svg.addEventListener("mousedown", (ev) => { ev.preventDefault(); svg.focus({ preventScroll: true }); });
       svg.addEventListener("dragstart", (ev) => ev.preventDefault());
+      // Touch: sliding a finger reads out the hours; HOLDING still for a moment and then sliding makes a span. Mouse: a
+      // drag makes a span at once. A tap in the span zooms to it AT ONCE; a second tap soon after (a double tap) zooms
+      // all the way out, so a double tap inside a span just flashes in and out. A tap outside lets go of the span.
+      const HOLD_MS = 380, MOVE_PX = 10, DOUBLE_MS = 320;
+      let holdTimer = null;
+      const stopHold = () => { clearTimeout(holdTimer); holdTimer = null; };
+      svg.addEventListener("contextmenu", (ev) => ev.preventDefault());                  // (a long press must not open a menu)
+      svg.addEventListener("touchmove", (ev) => { if (drag && drag.on) ev.preventDefault(); }, { passive: false });   // (nor scroll the page while spanning)
       svg.addEventListener("pointerdown", (ev) => {
-        drag = { x: ev.clientX, t: timeAt(ev), on: false };
+        const touch = ev.pointerType !== "mouse";
+        drag = { x: ev.clientX, t: timeAt(ev), on: false, touch, scrub: false };
         try { svg.setPointerCapture(ev.pointerId); } catch (_) {}
         if (!sel) pick(ev);
+        if (touch && spec.range) holdTimer = setTimeout(() => {
+          if (!drag || drag.on || drag.scrub) return;
+          drag.on = true; setSel(drag.t, drag.t);                                        // held in place: the span starts here
+          if (navigator.vibrate) navigator.vibrate(12);
+        }, HOLD_MS);
       });
       svg.addEventListener("pointermove", (ev) => {
         if (!drag) { if (!sel) pick(ev); return; }
-        if (!drag.on && Math.abs(ev.clientX - drag.x) >= 6 && spec.range) drag.on = true;
-        if (drag.on) setSel(drag.t, timeAt(ev)); else if (!sel) pick(ev);
-      });
-      svg.addEventListener("pointerup", (ev) => {
-        const was = drag; drag = null;
-        if (!was || was.on) { lastTap = null; return; }            // (a drag, not a tap)
-        const double = lastTap && ev.timeStamp - lastTap.at < 350 && Math.abs(ev.clientX - lastTap.x) < 24;
-        const inSel = sel && was.t >= sel.a && was.t <= sel.b;
-        if (double) {
-          lastTap = null;
-          if (inSel) zoomTo(sel.a, sel.b); else zoomOut();
+        const moved = Math.abs(ev.clientX - drag.x);
+        if (drag.on) { setSel(drag.t, timeAt(ev)); return; }
+        if (drag.touch) {
+          if (moved >= MOVE_PX) { drag.scrub = true; stopHold(); }
+          if (drag.scrub) { if (sel) clearSel(); pick(ev); }
           return;
         }
-        lastTap = { at: ev.timeStamp, x: ev.clientX };
-        if (sel && !inSel) clearSel();                             // a tap outside the stretch lets go of it
+        if (moved >= 6 && spec.range) { drag.on = true; setSel(drag.t, timeAt(ev)); } else if (!sel) pick(ev);
       });
-      svg.addEventListener("pointercancel", () => { drag = null; });
+      svg.addEventListener("pointerup", (ev) => {
+        stopHold();
+        const was = drag; drag = null;
+        if (!was) return;
+        if (was.on || was.scrub) { delete TAPS[host.id]; return; }       // (a span just made, or a finger slid across)
+        const last = TAPS[host.id];
+        if (last && ev.timeStamp - last.at < DOUBLE_MS && Math.abs(ev.clientX - last.x) < 24) { delete TAPS[host.id]; zoomOut(); return; }
+        TAPS[host.id] = { at: ev.timeStamp, x: ev.clientX };
+        if (sel && was.t >= sel.a && was.t <= sel.b) zoomTo(sel.a, sel.b);
+        else if (sel) clearSel();
+      });
+      svg.addEventListener("pointercancel", () => { stopHold(); drag = null; });
       svg.addEventListener("pointerleave", () => { if (!drag) hide(); });
       svg.addEventListener("keydown", (ev) => {
         const dir = ev.key === "ArrowRight" ? 1 : ev.key === "ArrowLeft" ? -1 : 0;
@@ -696,11 +717,27 @@
     }
 
     // ---- load ----
+    // What is already past when the page draws: a cached page can be an hour or so older than the moment it is
+    // shown (and a day, just after midnight), so hours, days and notable items that have ended are dropped.
+    function trim(d) {
+      const t = Date.now() / 1000, hour = Math.floor(t / 3600) * 3600;
+      return { ...d, hourly: (d.hourly || []).filter((x) => x.t >= hour), daily: (d.daily || []).filter((x) => x.end > t),
+               notable: (d.notable || []).filter((x) => x.end > t) };
+    }
+    // The cached page's forecast with its "now" (filled in by the server as it was served), as /outlook gives it.
+    function embedded() {
+      if (!EMBEDDED || !EMBEDDED.outlook) return null;
+      const n = EMBEDDED.now;
+      return n ? { ...EMBEDDED.outlook, now: n.now, air: n.air } : EMBEDDED.outlook;
+    }
+
     async function load(first) {
       const msg = document.getElementById("msg");
       const zone = TZ_PARAM || (Intl.DateTimeFormat().resolvedOptions().timeZone || "");
-      let data;
-      try {
+      // (remembered so the server can serve this point's cached page in this zone next time)
+      if (!TZ_PARAM && zone) document.cookie = `wr_tz=${encodeURIComponent(zone)}; max-age=31536000; path=/location; SameSite=Lax`;
+      let data = first ? embedded() : null;
+      if (!data) try {
         const res = await fetch(`/api/models/outlook?lat=${LAT}&lon=${LON}&tz=${encodeURIComponent(zone)}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         data = await res.json();
@@ -713,6 +750,7 @@
         }
         return;                                          // a failed refresh keeps showing what was there
       }
+      data = trim(data);
       setZone(data.meta.tz);
       LAST = data;
       document.getElementById("subtitle").textContent = `${LAT.toFixed(4)}, ${LON.toFixed(4)}`;

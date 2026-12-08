@@ -190,12 +190,8 @@ _OUTLOOK_ATTRIBUTES = ("temperature", "dewpoint", "apparent-temperature", "relat
                        "pm25", "ozone")
 
 
-def _outlook(query):
-    """The location page's outlook, built by the REAL builder from sample series (so the page is exercised
-    the way it will be fed, with sample weather instead of NBM)."""
-    from weather_radar.lib import outlook
+def _outlook_series(lat, lon):
     start, end = _window()
-    lat, lon = _num(query, "lat", 0), _num(query, "lon", 0)
     times = range(start, end + 1, 3600)
     series = {}
     for name in _OUTLOOK_ATTRIBUTES:
@@ -206,7 +202,26 @@ def _outlook(query):
     for name in ("pm25", "ozone"):                 # (the air-quality chart's fine-step curve)
         spec = _spec(name)
         series[name + "-curve"] = [(t, _value(spec, lat, lon, t, start)) for t in range(start, end + 1, 300)]
-    return _json(outlook.build(series, lat, lon, time.time(), query.get("tz") or None))
+    return series
+
+
+def _outlook(query):
+    """The location page's outlook, built by the REAL builder from sample series (so the page is exercised
+    the way it will be fed, with sample weather instead of NBM)."""
+    from weather_radar.lib import outlook
+    lat, lon = _num(query, "lat", 0), _num(query, "lon", 0)
+    return _json(outlook.build(_outlook_series(lat, lon), lat, lon, time.time(), query.get("tz") or None))
+
+
+def _now(query):
+    """/api/models/now from the same sample series, cut to the hours it reads (as the real one is)."""
+    from weather_radar.lib import outlook
+    lat, lon = _num(query, "lat", 0), _num(query, "lon", 0)
+    now = time.time()
+    lo, hi = outlook.now_hours(now)
+    full = _outlook_series(lat, lon)
+    series = {k: [(t, v) for t, v in pts if lo <= t <= hi] for k, pts in full.items() if not k.endswith("-curve")}
+    return _json(outlook.build_now(series, lat, lon, now, query.get("tz") or None, present=set(full)))
 
 
 def respond(path, query):
@@ -229,6 +244,8 @@ def respond(path, query):
         return _stream(rest[0], query.get("kind"), query)
     if rest == ["outlook"]:
         return _outlook(query)
+    if rest == ["now"]:
+        return _now(query)
     if len(rest) == 3 and rest[1] == "params":
         return _graph_series(rest[0], rest[2], query)
     return None

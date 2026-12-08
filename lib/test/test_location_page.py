@@ -293,35 +293,72 @@ def _axis_labels(pg, host):
     return pg.eval_on_selector_all(f"#{host} svg g.axis text", "els => els.map(e => e.textContent)")
 
 
-def test_double_tapping_a_stretch_zooms_in_and_double_tapping_elsewhere_zooms_out(open_page):
+def test_a_tap_in_the_stretch_zooms_to_it_and_a_double_tap_zooms_all_the_way_out(open_page):
     o = open_page()
     pg = o.pg
     before = _axis_labels(pg, "chartTemp")
     box, y = _drag(pg, "chartTemp", 0.3, 0.45)
     pg.wait_for_function("getComputedStyle(document.querySelector('#chartTemp .tip')).display === 'block'")
-    pg.mouse.dblclick(box["x"] + box["width"] * 0.375, y)                    # inside the stretch: zoom to it
-    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
+    pg.mouse.click(box["x"] + box["width"] * 0.375, y)                       # one tap inside the stretch: zoom to it, at once
+    assert pg.evaluate("document.querySelector('#chartTemp').dataset.zoomed") == "1"                                # (no wait for a second tap)
     zoomed = _axis_labels(pg, "chartTemp")
     assert any(("AM" in t or "PM" in t) for t in zoomed) and not any(("AM" in t or "PM" in t) for t in before)    # hours now labelled
     assert pg.evaluate("getComputedStyle(document.querySelector('#chartTemp .tip')).display") == "none"           # the stretch is spent
     assert pg.evaluate("document.querySelector('#chartWind').dataset.zoomed") == ""                                 # each chart zooms on its own
-    pg.mouse.dblclick(box["x"] + box["width"] * 0.5, y)                      # no stretch: all the way back out
+    pg.mouse.dblclick(box["x"] + box["width"] * 0.5, y)                      # a double tap: all the way back out
     pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === ''")
     assert _axis_labels(pg, "chartTemp") == before and o.errors == []
 
 
-def test_double_tapping_outside_the_stretch_zooms_out_and_a_tap_outside_lets_go_of_it(open_page):
+def test_a_double_tap_inside_the_stretch_ends_zoomed_out_and_a_tap_outside_lets_go_of_it(open_page):
     o = open_page()
     pg = o.pg
     box, y = _drag(pg, "chartTemp", 0.3, 0.45)
-    pg.mouse.dblclick(box["x"] + box["width"] * 0.375, y)
-    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
-    box, y = _drag(pg, "chartTemp", 0.2, 0.6)                                # a new stretch while zoomed in
-    pg.mouse.dblclick(box["x"] + box["width"] * 0.9, y)                      # outside it
-    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === ''")
+    pg.mouse.dblclick(box["x"] + box["width"] * 0.375, y)                    # in, then straight back out
+    pg.wait_for_timeout(600)
+    assert pg.evaluate("document.querySelector('#chartTemp').dataset.zoomed") == ""
     box, y = _drag(pg, "chartTemp", 0.3, 0.45)
     pg.mouse.click(box["x"] + box["width"] * 0.8, y)                         # one tap outside: the stretch goes
     assert pg.evaluate("document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('visibility')") == "hidden"
+    pg.wait_for_timeout(500)
+    assert pg.evaluate("document.querySelector('#chartTemp').dataset.zoomed") == "" and o.errors == []
+
+
+def _touch(pg, cdp, kind, x, y):
+    pts = [] if kind == "touchEnd" else [{"x": x, "y": y}]
+    cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts})
+
+
+def test_on_touch_sliding_reads_out_the_hours_and_holding_then_sliding_makes_a_span(open_page):
+    o = open_page()
+    pg = o.pg
+    cdp = pg.context.new_cdp_session(pg)
+    svg = pg.locator("#chartTemp svg")
+    svg.scroll_into_view_if_needed()
+    box = svg.bounding_box()
+    y = box["y"] + box["height"] / 2
+    tip = lambda: pg.inner_text("#chartTemp .tip")
+    sel = "document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('visibility')"
+    # slide at once: a readout follows the finger, no span
+    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.3, y)
+    for k in range(1, 8):
+        _touch(pg, cdp, "touchMove", box["x"] + box["width"] * (0.3 + 0.04 * k), y)
+    seen = tip()
+    _touch(pg, cdp, "touchEnd", 0, 0)
+    assert "°F" in seen and " – " not in seen and pg.evaluate(sel) == "hidden"
+    # hold still, then slide: a span
+    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.3, y)
+    pg.wait_for_timeout(700)
+    for k in range(1, 8):
+        _touch(pg, cdp, "touchMove", box["x"] + box["width"] * (0.3 + 0.04 * k), y)
+    _touch(pg, cdp, "touchEnd", 0, 0)
+    assert " – " in tip() and pg.evaluate(sel) == "visible"
+    # one tap inside it zooms; a double tap zooms out
+    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.44, y); _touch(pg, cdp, "touchEnd", 0, 0)
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
+    for _ in range(2):
+        _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.5, y); _touch(pg, cdp, "touchEnd", 0, 0)
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === ''")
     assert o.errors == []
 
 

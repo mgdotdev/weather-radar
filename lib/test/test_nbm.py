@@ -183,6 +183,7 @@ class TestPublishedHours:
     @pytest.fixture(autouse=True)
     def _isolate(self, monkeypatch):
         monkeypatch.setattr(nbm, "_HOURS_CACHE", {})
+        monkeypatch.setattr(nbm, "_HOURS_FAILED", {})
 
     def _fake_requests(self, monkeypatch, pages, ok=True, calls=None):
         import sys, types

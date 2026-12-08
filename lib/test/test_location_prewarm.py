@@ -41,7 +41,7 @@ def test_a_maps_pins_get_their_location_page_only_when_the_map_is_kept_hot_for_e
     assert set(plain) <= set(every)
 
 
-def test_the_builder_warms_the_pins_location_pages_after_the_other_models_and_only_for_every_model_urls(monkeypatch):
+def test_the_builder_warms_every_maps_pins_location_pages_after_the_other_models(monkeypatch):
     from weather_radar.lib import hotcache
     other = "http://h/map/models/wind/?lat=1&lon=2"
     plain_map = "http://h/map/models/dewpoint/?lat=3&lon=4&pins=3%2C4%2CX"
@@ -50,9 +50,12 @@ def test_the_builder_warms_the_pins_location_pages_after_the_other_models_and_on
     calls = []
     monkeypatch.setattr(bundle, "build_for_url", lambda url: calls.append(("build", url)))
     monkeypatch.setattr(pointseries, "warm_url", lambda url, all_models=False: calls.append(("warm", url, all_models)))
+    from weather_radar.server import locationcache
+    monkeypatch.setattr(locationcache, "refresh_future", lambda points: calls.append(("pages", sorted(points))))
     bundle._build_pass()
     assert calls == [("build", MAP), ("warm", MAP, False), ("build", plain_map), ("warm", plain_map, False),
-                     ("build", other), ("warm", other, False), ("warm", MAP, True)]
+                     ("build", other), ("warm", other, False), ("warm", MAP, True), ("warm", plain_map, True),
+                     ("pages", [(3.0, 4.0), (47.8, -116.0), (48.1, -116.4)])]
 
 
 def test_warm_url_warms_each_location_series_once(monkeypatch):

@@ -281,6 +281,49 @@ def _accum(S, start, end):
     return out
 
 
+WANTED = ("temperature", "dewpoint", "apparent-temperature", "relative-humidity", "sky-cover", "wind-speed",
+          "wind-gust", "wind-u", "wind-v", "visibility", "quantitative-precipitation", "snowfall-amount",
+          "pm25", "ozone")
+
+
+def now_hours(now):
+    """The hourly samples `build_now` reads, as (first, last) epochs: the hour before the one `now` falls in to
+    the hour after the next. That covers the two hours bracketing `now` (what its values interpolate between),
+    the hour whose amount of rain and snow is the current rate, and the base series' first or last hour when
+    `now` is within an hour outside it (build moves `now` to that edge then)."""
+    h = int(now // HOUR) * HOUR
+    return h - HOUR, h + 2 * HOUR
+
+
+def build_now(series, lat, lon, now, tz=None, present=None):
+    """Just the "now" of build(): {"available", "meta", "now", "air", "today": {date, sunrise, sunset}}, from the
+    hourly samples in now_hours(now) alone. Every value is what build() gives from the whole series: `now` reads
+    only the two hours around it (and the current hour's amounts), and today's sun is worked out, not read.
+
+    present -- the attributes the WHOLE series has data for (default: those in `series`). build() picks its
+               base series (temperature, else the first that has data) from them and says the rest are missing;
+               when the base has no sample near `now` here, the forecast doesn't reach the present: now is None,
+               as build() says."""
+    zone, zone_name = resolve_zone(tz)
+    have = {k for k, v in (series or {}).items() if v}
+    present = set(have if present is None else present)
+    meta = {"lat": lat, "lon": lon, "tz": zone_name, "generated": int(now),
+            "missing": [k for k in WANTED if k not in present]}
+    base = next((k for k in WANTED if k in present), None)
+    d = datetime.fromtimestamp(now, zone).date()
+    a = datetime(d.year, d.month, d.day, tzinfo=zone)
+    b = datetime.combine(d + timedelta(days=1), datetime.min.time(), tzinfo=zone)
+    sunrise, sunset = sun.sun_times(lat, lon, a.timestamp(), b.timestamp())
+    today = {"date": d.isoformat(), "sunrise": None if sunrise is None else int(sunrise),
+             "sunset": None if sunset is None else int(sunset)}
+    if base is None:
+        return {"available": False, "meta": meta, "now": None, "air": None, "today": today}
+    if base not in have:
+        return {"available": True, "meta": meta, "now": None, "air": None, "today": today}
+    full = build({k: v for k, v in series.items() if k in present}, lat, lon, now, tz)
+    return {"available": True, "meta": meta, "now": full["now"], "air": full["air"], "today": today}
+
+
 def _curves(S, start, end):
     """{"pm25": [[t, v], ...], "ozone": [...]}: the air-quality splines at a fine step (the series
     "pm25-curve" / "ozone-curve"), from `start` to `end`, one decimal. Only for DRAWING a smooth chart; readouts

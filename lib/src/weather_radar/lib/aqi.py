@@ -232,10 +232,25 @@ def _nowcast_matrix(conc, chunk=2048):
 
 # --- Cycle discovery + download ---------------------------------------------
 
+_PROBE_FAILED = {"at": None}
+_FAIL_RECHECK_SECONDS = int(os.environ.get("NAQFC_FAIL_RECHECK_SECONDS", "60"))
+
+
 def _latest_cycle():
     """Return (yyyymmdd, cycle) for the newest NAQFC run that exists on NOMADS,
     trying today's 12z, today's 06z, then yesterday's. Returns None if none
-    reachable."""
+    reachable, and then (without asking) for _FAIL_RECHECK_SECONDS after: a
+    caller keeps the file it has meanwhile, and every request during an outage
+    would otherwise probe NOMADS again."""
+    failed = _PROBE_FAILED["at"]
+    if failed is not None and time.time() - failed < _FAIL_RECHECK_SECONDS:
+        return None
+    found = _probe_latest_cycle()
+    _PROBE_FAILED["at"] = None if found else time.time()
+    return found
+
+
+def _probe_latest_cycle():
     import requests
     from .connection import noaa_user_agent
     _ua = {"User-Agent": noaa_user_agent(warn=False)}  # NOMADS
@@ -485,6 +500,8 @@ def _load_grid(path, pollutant):
                 ec.codes_release(gid)
 
     result = {"size": size, "tree": tree, "frames": frames}
+    if tree is not None:
+        _TREE_CACHE[GRID_ID] = tree
     with _GRID_CACHE_LOCK:
         # Replace this path's entry (a different-size file supersedes it). Other
         # pollutants' paths are left alone.
@@ -494,9 +511,9 @@ def _load_grid(path, pollutant):
     return result
 
 
-def ensure_grid(pollutant="pm25"):
-    """Ensure the current NAQFC grid for `pollutant` is on disk (fresh) and
-    parsed; return the parsed-grid dict, or None if unavailable.
+def current_grib(pollutant="pm25"):
+    """Ensure the current NAQFC GRIB for `pollutant` is on disk (fresh); return its path, or None if
+    unavailable. (ensure_grid parses all of it; _load_window just the hours it needs.)
 
     Freshness is the HTTP Expires stamped onto the file's mtime (~4h, set by
     NOMADS). The fast path is: a remembered current file that's still fresh ->
@@ -510,7 +527,7 @@ def ensure_grid(pollutant="pm25"):
     with _CURRENT_PATH_LOCK:
         cur = _CURRENT_PATH.get(pollutant)
     if cur is not None and _is_fresh(cur):
-        return _load_grid(cur, pollutant)
+        return cur
 
     # Stale/unknown: re-probe the latest cycle. NOTE: NAQFC publishes only
     # twice daily (06z/12z) but the HTTP Expires is only ~4h out, so there's a
@@ -526,7 +543,7 @@ def ensure_grid(pollutant="pm25"):
         # NOMADS unreachable: fall back to the last file we have, even if its
         # Expires passed (stale data beats no data).
         if cur is not None and os.path.exists(cur):
-            return _load_grid(cur, pollutant)
+            return cur
         return None
     day, c = cyc
     resolved = _grib_path(day, c, pollutant)
@@ -543,7 +560,7 @@ def ensure_grid(pollutant="pm25"):
         with _CURRENT_PATH_LOCK:
             _CURRENT_PATH[pollutant] = resolved
             _CURRENT_CYCLE[pollutant] = (day, c)
-        return _load_grid(resolved, pollutant)
+        return resolved
 
     path = _download_grib(day, c, pollutant)
     if path is None:
@@ -551,7 +568,93 @@ def ensure_grid(pollutant="pm25"):
     with _CURRENT_PATH_LOCK:
         _CURRENT_PATH[pollutant] = path
         _CURRENT_CYCLE[pollutant] = (day, c)
-    return _load_grid(path, pollutant)
+    return path
+
+
+def ensure_grid(pollutant="pm25"):
+    """Ensure the current NAQFC grid for `pollutant` is on disk (fresh) and parsed (every hour); return the
+    parsed-grid dict, or None if unavailable. See current_grib for how the file is chosen."""
+    path = current_grib(pollutant)
+    return None if path is None else _load_grid(path, pollutant)
+
+
+# The grid's KD-tree (lat/lon -> cell) is the same for every file of the grid; a window load reuses the one a
+# whole load (or an earlier window load) built instead of reading 1.5M coordinates again.
+_TREE_CACHE = {}
+
+
+def _load_window(path, lo, hi, margin):
+    """Like _load_grid, but decoding only the hours needed around a moment: those valid in [lo, hi] and `margin`
+    more on each side (each hour's place in the file is found from its header alone, without decoding it). An hour
+    some worker already decoded is read from its file, as in _load_grid; nothing is memoized. When this process has
+    the whole file parsed already, that is returned instead (it costs nothing and is the exact series).
+
+    Returns {"size", "tree", "frames": [(epoch, values)], "edges": (reaches the first hour, reaches the last)} or
+    None."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    with _GRID_CACHE_LOCK:
+        cached = _GRID_CACHE.get(path)
+    if cached is not None and cached["size"] == size:
+        return {**cached, "edges": (True, True), "whole": True}
+
+    import numpy as np
+    import eccodes as ec
+    from scipy.spatial import cKDTree
+
+    def epoch_of(gid):
+        vd = ec.codes_get(gid, "validityDate")
+        vt = ec.codes_get(gid, "validityTime")
+        return int(datetime(vd // 10000, (vd // 100) % 100, vd % 100, vt // 100, vt % 100,
+                            tzinfo=timezone.utc).timestamp())
+
+    with open(path, "rb") as f:                         # pass 1: every hour's valid time (headers only)
+        epochs = []
+        while True:
+            gid = ec.codes_grib_new_from_file(f)
+            if gid is None:
+                break
+            try:
+                epochs.append(epoch_of(gid))
+            finally:
+                ec.codes_release(gid)
+    if not epochs:
+        return None
+    first = next((i for i, e in enumerate(epochs) if e >= lo), len(epochs))
+    last = max((i for i, e in enumerate(epochs) if e <= hi), default=-1)
+    a = max(0, min(first, last) - margin)
+    b = min(len(epochs) - 1, max(last, first) + margin)
+    tree = _TREE_CACHE.get(GRID_ID)
+    frames = []
+    with open(path, "rb") as f:                         # pass 2: decode just those
+        index = -1
+        while index < b:
+            gid = ec.codes_grib_new_from_file(f)
+            if gid is None:
+                break
+            index += 1
+            try:
+                if index < a:
+                    continue
+                if tree is None:
+                    lats = np.asarray(ec.codes_get_array(gid, "latitudes"))
+                    lons = np.asarray(ec.codes_get_array(gid, "longitudes"))
+                    lons = np.where(lons > 180, lons - 360, lons)
+                    tree = cKDTree(np.column_stack([lats, lons]))
+                    _TREE_CACHE[GRID_ID] = tree
+                epoch = epochs[index]
+                dec = _decoded_path(path, index)
+                hit = decoded.open_frame(dec, source_size=size, epoch=epoch)
+                vals = hit[1] if hit is not None else decoded.keep(dec, epoch, np.asarray(ec.codes_get_values(gid)),
+                                                                   source_size=size)
+                frames.append((epoch, vals))
+            finally:
+                ec.codes_release(gid)
+    if tree is None or not frames:
+        return None
+    return {"size": size, "tree": tree, "frames": frames, "edges": (a == 0, b == len(epochs) - 1)}
 
 
 # --- Area sampling ----------------------------------------------------------
@@ -740,9 +843,6 @@ def fit_area(area, pollutant="pm25"):
     clamped to >= 0 at evaluation (AQI can't be negative; a cubic fit can
     undershoot between knots — same guard as the NOAA non-negative attributes).
     """
-    import numpy as np
-    from scipy.interpolate import CubicSpline
-
     base, nowcast = _parse_pollutant(pollutant)
     if base not in POLLUTANTS:
         return None
@@ -751,7 +851,6 @@ def fit_area(area, pollutant="pm25"):
     if combined is None:
         return None
     epochs, series, points, _idx, grid = combined
-    convert = _CONVERTER[base]
 
     # The result depends only on the data (cycle, grid, prior-cycle backfill)
     # and the area's points, so identical requests share ONE fit: /aqi/range,
@@ -760,42 +859,83 @@ def fit_area(area, pollutant="pm25"):
            _points_sig(points))
 
     def _build():
-
         # The served forecast WINDOW is always the current cycle's span — prior
         # cycle hours exist only to feed NowCast's trailing average, not to extend
         # the user-visible timeline.
-        win_start = int(grid["frames"][0][0])
-        win_end = int(grid["frames"][-1][0])
-
-        # Concentration -> AQI for every (hour, point) at once, NaN = no value.
-        # (Per-point Python loops over ~10^4 points x ~10^2 hours were the bulk
-        # of a cold fit.) NowCast first averages the trailing hours.
-        conv = _CONVERTER_ARRAY[base]
-        aqi_mat = conv(_nowcast_matrix(series) if nowcast else series)
-
-        # Only fit over hours inside the current forecast window (prior-cycle
-        # hours are inputs to NowCast, not knots we want to serve/extrapolate).
-        in_win = (epochs >= win_start) & (epochs <= win_end)
-        finite = np.isfinite(aqi_mat) & in_win[:, None]
-        splines = []
-        for col in range(aqi_mat.shape[1]):
-            valid = finite[:, col]
-            if valid.sum() < 2:
-                splines.append(None)
-                continue
-            try:
-                splines.append(CubicSpline(epochs[valid], aqi_mat[valid, col]))
-            except Exception:
-                splines.append(None)
-
-        return {
-            "start": win_start,
-            "end": win_end,
-            "points": points,
-            "splines": splines,
-        }
+        return _fit_series(epochs, series, points, base, nowcast,
+                           int(grid["frames"][0][0]), int(grid["frames"][-1][0]))
 
     return _memo(key, _build)
+
+
+def _fit_series(epochs, series, points, base, nowcast, win_start, win_end):
+    """The fit itself (see fit_area): concentrations (hours x points) to AQI, one CubicSpline per point over the
+    hours in [win_start, win_end]."""
+    import numpy as np
+    from scipy.interpolate import CubicSpline
+    # Concentration -> AQI for every (hour, point) at once, NaN = no value.
+    # (Per-point Python loops over ~10^4 points x ~10^2 hours were the bulk
+    # of a cold fit.) NowCast first averages the trailing hours.
+    conv = _CONVERTER_ARRAY[base]
+    aqi_mat = conv(_nowcast_matrix(series) if nowcast else series)
+
+    # Only fit over hours inside the current forecast window (prior-cycle
+    # hours are inputs to NowCast, not knots we want to serve/extrapolate).
+    in_win = (epochs >= win_start) & (epochs <= win_end)
+    finite = np.isfinite(aqi_mat) & in_win[:, None]
+    splines = []
+    for col in range(aqi_mat.shape[1]):
+        valid = finite[:, col]
+        if valid.sum() < 2:
+            splines.append(None)
+            continue
+        try:
+            splines.append(CubicSpline(epochs[valid], aqi_mat[valid, col]))
+        except Exception:
+            splines.append(None)
+
+    return {
+        "start": win_start,
+        "end": win_end,
+        "points": points,
+        "splines": splines,
+    }
+
+
+def fit_area_window(area, pollutant, lo, hi, margin):
+    """fit_area for the times in [lo, hi] only, from the fewest hours of data: those around [lo, hi] (see
+    _load_window), and none of the prior cycle (that only feeds NowCast, and a raw pollutant's knots are the
+    current cycle's hours). For times in [lo, hi] the value is fit_area's to within what `margin` allows (a cubic
+    spline is global, but an hour's pull on it shrinks about 3.7x per hour away). Raw pollutants only (NowCast
+    needs the trailing hours: None). The fit also says "edges": whether it reaches the cycle's first and last
+    hour, so a caller can tell the window's own ends from the forecast's."""
+    import numpy as np
+    base, nowcast = _parse_pollutant(pollutant)
+    if base not in POLLUTANTS or nowcast:
+        return None
+    path = current_grib(base)
+    grid = None if path is None else _load_window(path, lo, hi, margin)
+    if grid is None or grid["tree"] is None or not grid["frames"]:
+        return None
+    coords = list(area.map_coordinates)
+    if not coords:
+        return None
+    _, idx = grid["tree"].query(np.array([[c.lat, c.lon] for c in coords]), k=1)
+    epochs = np.array([e for e, _ in grid["frames"]], dtype=float)
+    series = np.vstack([v[idx] for _, v in grid["frames"]])
+    edges = grid["edges"]
+    if not (edges[0] and edges[1]):
+        # A cell's spline is over its USABLE hours (no-data ones are left out), so it needs `margin` of them on
+        # each side of [lo, hi], unless the window already reaches that end of the cycle: else read more.
+        usable = np.isfinite(_CONVERTER_ARRAY[base](series))
+        before, after = usable[epochs < lo].sum(axis=0), usable[epochs > hi].sum(axis=0)
+        if not (((before >= margin) | edges[0]) & ((after >= margin) | edges[1])).all():
+            return fit_area_window(area, pollutant, lo, hi, 2 * margin + 1)
+    fit = _fit_series(epochs, series, [[c.lon, c.lat] for c in coords], base, False,
+                      int(epochs[0]), int(epochs[-1]))
+    fit["edges"] = grid["edges"]
+    fit["records"] = None if grid.get("whole") else len(grid["frames"])      # (None: the whole grid, in memory)
+    return fit
 
 
 # --- Dense (spatial) fitting: stage-1 temporal + stage-2 spatial ------------

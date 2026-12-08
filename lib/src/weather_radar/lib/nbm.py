@@ -144,9 +144,20 @@ def _forecast_hours(accumulate, hours=None):
 FORECAST_HOURS = _instant_hours()
 
 # GRIB fill / no-data sentinel handling: NBM uses a bitmap; eccodes returns the
-# GRIB missingValue (often 9999) for masked cells. Treat very large values as
-# fill.
+# GRIB missingValue (9999) for masked cells: exactly that value is "no data"
+# (see interp.usable; real values can be larger: visibility runs to ~16,000 m).
 _FILL = 9999.0
+
+
+# What an element's series and bundles hold changed for reasons other than new data: older cache entries are
+# keyed differently so they are never served (seriescache.path_for, the bundle key). Only listed elements move.
+#   visibility 2: values above 9999 m are data, not fill (before, nearly every clear hour was dropped)
+CONTENT_VERSIONS = {"visibility": 2}
+
+
+def content_version(attribute):
+    """The CONTENT_VERSIONS entry for `attribute` (1 when unlisted)."""
+    return CONTENT_VERSIONS.get(attribute, 1)
 
 
 # --- Element mapping --------------------------------------------------------
@@ -233,8 +244,13 @@ def _primary(attribute):
 
 # --- Cycle resolution -------------------------------------------------------
 
-_CYCLE_CACHE = {"resolved": None, "at": 0.0, "ttl": None}
+_CYCLE_CACHE = {"resolved": None, "at": 0.0, "ttl": None, "failed_at": None}
 _CYCLE_LOCK = threading.Lock()
+# One lookup at a time: callers that find it due while another is running keep the cycle in use.
+_CYCLE_PROBE_LOCK = threading.Lock()
+# After a lookup (or a bucket listing) that reached nothing (the network or the bucket is down), don't try again
+# for this long: every caller asking meanwhile would otherwise start its own round of probes, each retried.
+_FAIL_RECHECK_SECONDS = int(os.environ.get("NBM_FAIL_RECHECK_SECONDS", "60"))
 # Re-resolve the latest cycle at most this often (NBM publishes ~hourly cycles
 # but each takes time to appear; probing every request is wasteful).
 _CYCLE_RECHECK_SECONDS = int(os.environ.get("NBM_CYCLE_RECHECK_SECONDS", "900"))
@@ -342,13 +358,37 @@ def latest_cycle(force=False):
     passed over for the one before it (see _CYCLE_PENDING_RECHECK_SECONDS), unless it has been uploading for longer
     than _CYCLE_SETTLE_SECONDS, or nothing older is available, or its hours can't be listed (the old rule then: its
     first hour is there)."""
+    def cached():
+        """(answer, True) when the cache answers without a lookup."""
+        now = time.time()
+        with _CYCLE_LOCK:
+            ttl = _CYCLE_CACHE.get("ttl") or _CYCLE_RECHECK_SECONDS
+            if not force and _CYCLE_CACHE["resolved"] is not None and now - _CYCLE_CACHE["at"] < ttl:
+                return _CYCLE_CACHE["resolved"], True
+            failed = _CYCLE_CACHE.get("failed_at")
+            if not force and failed is not None and now - failed < _FAIL_RECHECK_SECONDS:
+                return _CYCLE_CACHE["resolved"], True              # (the last lookup reached nothing: wait)
+            return _CYCLE_CACHE["resolved"], False
+
+    answer, done = cached()
+    if done:
+        return answer
+    # Single flight: with a cycle in use, a caller that finds a lookup already running keeps using it; with none
+    # yet, it waits for that lookup's answer.
+    if not _CYCLE_PROBE_LOCK.acquire(blocking=answer is None):
+        return answer
+    try:
+        answer, done = cached()                    # (the lookup it waited for may have just answered)
+        if done:
+            return answer
+        return _probe_latest_cycle(answer)
+    finally:
+        _CYCLE_PROBE_LOCK.release()
+
+
+def _probe_latest_cycle(previous):
+    """The lookup itself (see latest_cycle). `previous`: the cycle in use, kept when nothing can be reached."""
     now = time.time()
-    with _CYCLE_LOCK:
-        ttl = _CYCLE_CACHE.get("ttl") or _CYCLE_RECHECK_SECONDS
-        if (not force and _CYCLE_CACHE["resolved"] is not None
-                and now - _CYCLE_CACHE["at"] < ttl):
-            return _CYCLE_CACHE["resolved"]
-        previous = _CYCLE_CACHE["resolved"]
 
     # What a complete cycle looks like: the one in use now, or the usual schedule.
     reference = list(_DEFAULT_HOURS)
@@ -389,8 +429,17 @@ def latest_cycle(force=False):
             break
     resolved = resolved or fallback               # (nothing complete at all: the newest there is, as before)
     if resolved is None:
-        return None
+        # Nothing could be reached: keep the cycle in use (its files are on disk), and don't look again for a while.
+        with _CYCLE_LOCK:
+            first = _CYCLE_CACHE.get("failed_at") is None
+            _CYCLE_CACHE["failed_at"] = time.time()
+        if first:
+            logger.warning("NBM: no cycle could be reached; %s; looking again every %ds until one can",
+                           "staying on blend.%s/%s" % previous if previous else "no forecast until then",
+                           _FAIL_RECHECK_SECONDS)
+        return previous
     with _CYCLE_LOCK:
+        _CYCLE_CACHE["failed_at"] = None
         _CYCLE_CACHE["resolved"] = resolved
         _CYCLE_CACHE["at"] = now
         # a newer cycle is on its way: look again soon, so the switch follows the upload closely
@@ -409,6 +458,7 @@ def latest_cycle(force=False):
 # --- Published forecast hours (bucket listing) ------------------------------
 
 _HOURS_CACHE = {}        # (day, cc) -> (fetched_at, [fhours])
+_HOURS_FAILED = {}       # (day, cc) -> when its listing last reached nothing
 _HOURS_LOCK = threading.Lock()
 
 
@@ -456,9 +506,18 @@ def _published_hours(day, cc, fresh=False):
     now = time.time()
     with _HOURS_LOCK:
         hit = _HOURS_CACHE.get(key)
+        failed = _HOURS_FAILED.get(key)
     if not fresh and hit is not None and now - hit[0] < _CYCLE_RECHECK_SECONDS:
         return hit[1]
-    hours = _list_published_hours(day, cc)
+    if failed is not None and now - failed < _FAIL_RECHECK_SECONDS:
+        hours = None                              # (the last listing reached nothing: don't ask again yet)
+    else:
+        hours = _list_published_hours(day, cc)
+        with _HOURS_LOCK:
+            if hours:
+                _HOURS_FAILED.pop(key, None)
+            else:
+                _HOURS_FAILED[key] = now
     if not hours:
         if hit is not None:
             return hit[1]                         # keep the last good listing
@@ -798,40 +857,13 @@ def save_decoded(path, blob):
     return "ok"
 
 
-def _load_grid(attribute):
-    """Fetch (idx+range) and parse every published forecast-hour record for
-    `attribute` from the latest cycle; build the grid index once and the
-    (epoch, values) frame list. Memoized per attribute, keyed on the cycle AND
-    the fetch plan (so a cycle first loaded mid-upload is rebuilt once more of
-    its hours are published). Returns the dict or None."""
+def _read_records(day, cc, var, level, plan, tree=None):
+    """Fetch what isn't on disk yet and parse every record of `plan` ([(fhour, block_hours|None)]) of one
+    element: (grid index, [(epoch, values)] sorted and de-duplicated, hours skipped for a passing reason).
+    Without a `tree` the index is built from the first record parsed. Shared by _load_grid (every hour of the
+    cycle) and _load_window (just the hours around a moment)."""
     import concurrent.futures
 
-    spec = ELEMENTS.get(attribute)
-    if spec is None:
-        return None
-    cyc = latest_cycle()
-    if cyc is None:
-        return None
-    day, cc = cyc
-    var, level = spec["var"], spec["level"]
-    accum = spec.get("accum", False)
-    published = _published_hours(day, cc)
-    if accum:
-        plan = _accum_schedule(published)            # [(fhour, block_hours)]
-    else:
-        plan = [(fh, None) for fh in _instant_hours(published)]
-    if not plan:
-        return None
-
-    cache_key = (day, cc, attribute, len(plan), plan[-1][0])
-    with _GRID_CACHE_LOCK:
-        cached = _GRID_CACHE.get(attribute)
-        if (cached is not None and cached["key"] == cache_key
-                and (cached.get("retry_at") is None
-                     or time.time() < cached["retry_at"])):
-            return cached
-
-    tree = None
     frames = []
 
     # Resolve each record to a fetch spec (idx read only; no body download),
@@ -919,7 +951,7 @@ def _load_grid(attribute):
             tree = t
         frames.append((epoch, vals))
     if tree is None or not frames:
-        return None
+        return tree, [], n_skipped
 
     seen = set()
     deduped = []
@@ -928,6 +960,44 @@ def _load_grid(attribute):
             continue
         seen.add(epoch)
         deduped.append((epoch, vals))
+    return tree, deduped, n_skipped
+
+
+def _load_grid(attribute):
+    """Fetch (idx+range) and parse every published forecast-hour record for
+    `attribute` from the latest cycle; build the grid index once and the
+    (epoch, values) frame list. Memoized per attribute, keyed on the cycle AND
+    the fetch plan (so a cycle first loaded mid-upload is rebuilt once more of
+    its hours are published). Returns the dict or None."""
+    spec = ELEMENTS.get(attribute)
+    if spec is None:
+        return None
+    cyc = latest_cycle()
+    if cyc is None:
+        return None
+    day, cc = cyc
+    var, level = spec["var"], spec["level"]
+    accum = spec.get("accum", False)
+    published = _published_hours(day, cc)
+    if accum:
+        plan = _accum_schedule(published)            # [(fhour, block_hours)]
+    else:
+        plan = [(fh, None) for fh in _instant_hours(published)]
+    if not plan:
+        return None
+
+    cache_key = (day, cc, attribute, len(plan), plan[-1][0])
+    with _GRID_CACHE_LOCK:
+        cached = _GRID_CACHE.get(attribute)
+        if (cached is not None and cached["key"] == cache_key
+                and (cached.get("retry_at") is None
+                     or time.time() < cached["retry_at"])):
+            return cached
+
+    tree, deduped, n_skipped = _read_records(day, cc, var, level, plan)
+    if tree is None or not deduped:
+        return None
+    _remember_index(tree)
 
     # Cycle init (f000) epoch: the cumulative-total anchor for accumulation.
     init = int(datetime.strptime(day, "%Y%m%d")
@@ -950,12 +1020,84 @@ def _load_grid(attribute):
     return result
 
 
-def _vector_grid(attribute):
+# The grid index (lat/lon -> cell) is the same for every record of the region, so once any load has built it, a
+# window load reuses it instead of decoding a whole record just for that.
+_INDEX_CACHE = {}
+
+
+def _remember_index(tree):
+    if tree is not None:
+        _INDEX_CACHE[NBM_REGION] = tree
+
+
+def _window_plan(plan, init, lo, hi, margin):
+    """The part of `plan` ([(fhour, block|None)], valid at init + fhour) needed to evaluate the fit between epochs
+    `lo` and `hi`: the records valid in [lo, hi], `margin` more on each side, and the one record before (an
+    accumulation's running total starts there). Returns (sub-plan, first index, last index)."""
+    epochs = [init + fh * 3600 for fh, _ in plan]
+    first = next((i for i, e in enumerate(epochs) if e >= lo), len(epochs))
+    last = max((i for i, e in enumerate(epochs) if e <= hi), default=-1)
+    a = max(0, min(first - 1, last) - margin)
+    b = min(len(plan) - 1, max(last + 1, first) + margin)
+    return plan[a:b + 1], a, b
+
+
+def _load_window(attribute, window):
+    """Like _load_grid, but only the records needed around a moment: `window` = (lo, hi, margin) epochs and
+    records (see _window_plan). Everything else about them (where they come from, the decoded files every worker
+    shares) is as _load_grid. When this process already holds the whole grid it is returned instead: it costs
+    nothing more and is the exact series. Not memoized (it is small, and the moment moves).
+
+    The result is shaped like _load_grid's, plus:
+      "anchor"   the epoch an accumulation's running total starts from: the record before the first one read (or
+                 the cycle init when the window reaches the start), so the totals differ from the whole-cycle ones
+                 by a constant only, and every amount (a difference of two totals) is the same;
+      "edges"    (reaches the first record of the cycle, reaches the last one): where it doesn't, the cycle goes on
+                 past what was read, so the window's own first/last time is not the forecast's."""
+    spec = ELEMENTS.get(attribute)
+    if spec is None:
+        return None
+    cyc = latest_cycle()
+    if cyc is None:
+        return None
+    day, cc = cyc
+    accum = spec.get("accum", False)
+    published = _published_hours(day, cc)
+    plan = _accum_schedule(published) if accum else [(fh, None) for fh in _instant_hours(published)]
+    if not plan:
+        return None
+    init = int(datetime.strptime(day, "%Y%m%d").replace(hour=int(cc), tzinfo=timezone.utc).timestamp())
+    with _GRID_CACHE_LOCK:
+        cached = _GRID_CACHE.get(attribute)
+    if cached is not None and cached["key"] == (day, cc, attribute, len(plan), plan[-1][0]) \
+            and cached.get("retry_at") is None:
+        return {**cached, "anchor": cached["init"], "edges": (True, True), "whole": True}
+    lo, hi, margin = window
+    sub, a, b = _window_plan(plan, init, lo, hi, margin)
+    if not sub:
+        return None
+    tree, frames, n_skipped = _read_records(day, cc, spec["var"], spec["level"], sub, _INDEX_CACHE.get(NBM_REGION))
+    if tree is None or not frames:
+        return None
+    _remember_index(tree)
+    anchor = init if a == 0 else init + plan[a][0] * 3600
+    # (an accumulation's first record read is only the anchor: its own amount fell before it)
+    if accum and a > 0:
+        frames = [(e, v) for e, v in frames if e > anchor]
+    return {"key": ("window", day, cc, attribute, a, b), "tree": tree, "frames": frames, "init": anchor,
+            "anchor": anchor, "edges": (a == 0, b == len(plan) - 1),
+            "retry_at": (time.time() + _INCOMPLETE_RETRY_SECONDS) if n_skipped else None}
+
+
+def _vector_grid(attribute, window=None):
     """The grid of a derived wind component: the speed grid and the direction grid, paired by
     forecast time. Each frame holds the (speed, direction) arrays; the component is worked out
     from the cells an area actually uses (see _cells), so nothing is copied or held twice."""
     speed_attr, dir_attr, _which = ELEMENTS[attribute]["vector"]
-    speed, direction = _load_grid(speed_attr), _load_grid(dir_attr)
+    if window is None:
+        speed, direction = _load_grid(speed_attr), _load_grid(dir_attr)
+    else:
+        speed, direction = _load_window(speed_attr, window), _load_window(dir_attr, window)
     if speed is None or direction is None:
         return None
     by_epoch = {epoch: vals for epoch, vals in direction["frames"]}
@@ -963,8 +1105,12 @@ def _vector_grid(attribute):
     if not frames:
         return None
     retry = [r for r in (speed.get("retry_at"), direction.get("retry_at")) if r is not None]
-    return {**speed, "key": (speed["key"], direction["key"], attribute), "frames": frames,
-            "retry_at": min(retry) if retry else None}
+    out = {**speed, "key": (speed["key"], direction["key"], attribute), "frames": frames,
+           "retry_at": min(retry) if retry else None}
+    if window is not None:
+        out["edges"] = tuple(x and y for x, y in zip(speed["edges"], direction["edges"]))
+        out["whole"] = bool(speed.get("whole") and direction.get("whole"))
+    return out
 
 
 def incomplete(attribute):
@@ -981,13 +1127,13 @@ def incomplete(attribute):
         return any((_GRID_CACHE.get(n) or {}).get("retry_at") is not None for n in names)
 
 
-def _grid_for(attribute):
+def _grid_for(attribute, window=None):
     """The parsed grid behind `attribute`: its own records, or for a derived wind component the
-    paired speed and direction records."""
+    paired speed and direction records. With a `window` (see _load_window), only the records around it."""
     spec = ELEMENTS.get(attribute)
     if spec is not None and spec.get("vector"):
-        return _vector_grid(attribute)
-    return _load_grid(attribute)
+        return _vector_grid(attribute, window) if window is not None else _vector_grid(attribute)
+    return _load_window(attribute, window) if window is not None else _load_grid(attribute)
 
 
 def _cells(vals, idx, spec):
@@ -1090,7 +1236,7 @@ def _area_block(index, area):
 _NO_OVERLAP = object()
 
 
-def fit_area(area, attribute, accumulate=False):
+def fit_area(area, attribute, accumulate=False, window=None):
     """Resolve an area's NBM field into per-cell splines over the forecast
     series (epoch -> display value). Returns:
     {start, end, points:[MapCoordinate], splines:[...], units, nonneg} or None.
@@ -1101,14 +1247,20 @@ def fit_area(area, attribute, accumulate=False):
     duplicated cells), and the fit also carries a "block" entry so
     fit_area_dense can densify in grid space. With the KD-tree fallback, the
     points are the area's lat/lon lattice snapped to the nearest cell (the
-    previous behavior)."""
+    previous behavior).
+
+    With a `window` = (lo, hi, margin), only the records around [lo, hi] are read (see _load_window) and the fit
+    covers just them: for the times in [lo, hi] it is the whole-cycle fit's value to within what `margin` allows
+    (a cubic spline is global, but a record's pull on it shrinks about 3.7x per record away), and an
+    accumulation's AMOUNTS are exact (its monotone fit is local and its running total starts at the window).
+    The fit then also says "edges": whether it reaches the forecast's first and last record."""
     import numpy as np
     from .area import MapCoordinate
 
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return None
-    grid = _grid_for(attribute)
+    grid = _grid_for(attribute, window) if window is not None else _grid_for(attribute)
     if grid is None or grid["tree"] is None or not grid["frames"]:
         return None
 
@@ -1130,6 +1282,9 @@ def fit_area(area, attribute, accumulate=False):
     # Gather only the selected cells from each frame. (Stacking whole frames
     # first would copy every ~3.7M-cell grid for every fit.)
     series = np.vstack([_cells(v, idx, spec) for _, v in grid["frames"]])
+    if window is not None and _window_too_thin(series, epochs, window, accumulate, grid.get("edges", (True, True))):
+        lo, hi, margin = window                    # some cell has too few usable records read: read more
+        return fit_area(area, attribute, accumulate, window=(lo, hi, 2 * margin + 1))
 
     convert = spec["convert"]
     # For ACCUMULATION, anchor the cumulative zero at the cycle init (f000) —
@@ -1175,7 +1330,28 @@ def fit_area(area, attribute, accumulate=False):
     }
     if block is not None:
         fit["block"] = {"block": block, "positions": np.asarray(kept)}
+    if window is not None:
+        fit["edges"] = grid.get("edges", (True, True))
+        fit["records"] = None if grid.get("whole") else len(grid["frames"])     # (None: the whole grid, in memory)
     return fit
+
+
+def _window_too_thin(series, epochs, window, accumulate, edges):
+    """True if a windowed fit's records don't stand in for the whole cycle at some cell. Missing values (the
+    fill) are left out of a fit, so what counts is the USABLE records: a cell's spline needs `margin` of them on
+    each side of [lo, hi] (unless the window already reaches that end of the forecast), and an accumulation's
+    cell is only kept with one at all (with none read, the rest of the cycle may still have one)."""
+    from . import interp
+    if edges[0] and edges[1]:
+        return False                               # (the whole cycle was read)
+    lo, hi, margin = window
+    valid = interp.usable(series, _FILL)           # (the same test the fit uses)
+    if accumulate:
+        return not bool(valid.any(axis=0).all())
+    before = valid[epochs < lo].sum(axis=0)
+    after = valid[epochs > hi].sum(axis=0)
+    ok = ((before >= margin) | edges[0]) & ((after >= margin) | edges[1])
+    return not bool(ok.all())
 
 
 WR_NBM_UPSAMPLE = "WR_NBM_UPSAMPLE"

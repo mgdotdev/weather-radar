@@ -49,6 +49,16 @@ def upsample_env(var_name, default=1):
 FILL = 9999.0
 
 
+def usable(raw, fill=FILL):
+    """Which values are data: finite and not EXACTLY the fill value. Not "below the fill": NBM's visibility is
+    in meters and a clear sky reads up to ~16,000, so a threshold at 9999 threw away every hour clearer than
+    about 6 miles (nearly all of them) and the fit then ran through the foggy hours alone. (The fill is exact
+    in the decoded float32 frames too, and NBM's values are coarsely quantized: 9999 itself does not occur.)"""
+    import numpy as np
+    raw = np.asarray(raw, dtype=float)
+    return np.isfinite(raw) & (raw != fill)
+
+
 def fit_column(raw, epochs, start_epoch, convert, accumulate, fill=FILL):
     """SHARED stage-1 temporal fit for one lattice point — the single
     implementation used by the NBM and AQI sources so their fitting
@@ -57,7 +67,7 @@ def fit_column(raw, epochs, start_epoch, convert, accumulate, fill=FILL):
     Fits `raw` (values over absolute-epoch `epochs`) to an interpolator mapping
     epoch -> display value, or None if it can't be fit:
       * observation (accumulate=False): spline the raw per-interval/instant
-        values (CubicSpline). `fill` sentinels are masked; needs >= 2 valid.
+        values (CubicSpline). `fill` sentinels (and NaN) are masked; needs >= 2 valid.
       * accumulation (accumulate=True): integrate a cumulative total from the
         window start (fill intervals contribute 0), fit with a MONOTONE
         PchipInterpolator so the running total never dips between knots. A 0 is
@@ -68,7 +78,7 @@ def fit_column(raw, epochs, start_epoch, convert, accumulate, fill=FILL):
     from scipy.interpolate import CubicSpline, PchipInterpolator
 
     raw = np.asarray(raw, dtype=float)
-    valid = raw < (fill - 1.0)       # mask fill/no-data
+    valid = usable(raw, fill)        # mask fill/no-data
 
     if accumulate:
         # Cumulative total from the window start. Fill intervals contribute 0

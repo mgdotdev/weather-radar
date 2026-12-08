@@ -57,13 +57,24 @@ def normalize_step(dt):
     return dt if dt > 0 else 3600
 
 
+def _content_version(attribute):
+    try:
+        from .nbm import content_version
+        return content_version(str(attribute))
+    except Exception:
+        return 1
+
+
 def path_for(kind, attribute, lat, lon, dt, root=None):
     """Cache file for one series. Coordinates are rounded to 6 decimals (as the
     graph links write them) and dt is normalized, so `dt=0` and `dt=3600` are
     one entry."""
-    sig = "|".join(("v%d" % FORMAT_VERSION, str(kind), str(attribute),
-                    "%.6f" % round(float(lat), 6), "%.6f" % round(float(lon), 6),
-                    str(normalize_step(dt))))
+    parts = ["v%d" % FORMAT_VERSION, str(kind), str(attribute),
+             "%.6f" % round(float(lat), 6), "%.6f" % round(float(lon), 6), str(normalize_step(dt))]
+    cv = _content_version(attribute)
+    if cv > 1:                                  # (unlisted attributes keep the keys they had)
+        parts.append("c%d" % cv)
+    sig = "|".join(parts)
     name = hashlib.sha256(sig.encode()).hexdigest()[:20] + ".json.gz"
     return os.path.join(root or SERIES_ROOT, name)
 

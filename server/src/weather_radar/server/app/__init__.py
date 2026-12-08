@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import logging
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
@@ -9,6 +10,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Template
 
 from weather_radar.lib import auth as _auth
+
+logger = logging.getLogger(__name__)
 
 
 def _admin_authed(request):
@@ -615,19 +618,46 @@ def forecast(model: str, lat: float, lon: float, days: int = 0, name: str = None
     return html
 
 
-@router.get("/location/", response_class=HTMLResponse)
-def location(lat: float, lon: float, name: str = None, tz: str = None, theme: str = "auto"):
-    """Everything about one place on a single page: the weather now, the next two days hour by hour, each day of
-    the forecast, the weather worth knowing about, and the air. The page asks /api/models/outlook for it, in
-    the viewer's time zone (`tz` overrides the browser's), and draws it. `name` titles it (a pin's name);
-    `theme` is light, dark or auto (follow the device)."""
+TZ_COOKIE = "wr_tz"           # the viewer's time zone, remembered by the location page (see locationcache)
+
+
+def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null"):
+    """The location page's HTML with each value given as a JavaScript literal (see script_json): the place's
+    name, the tz= override, the theme, and the forecast embedded in it (or null: the page fetches it)."""
     with open(LOCATION_HTML) as f:
         template = Template(f.read())
     return template.render({
         "starting_latitude": float(lat),
         "starting_longitude": float(lon),
-        "location_name": script_json(name or ""),
-        "time_zone": script_json(tz or ""),
-        "theme": script_json(theme if theme in ("light", "dark") else "auto"),
+        "location_name": name_js,
+        "time_zone": tz_js,
+        "theme": theme_js,
+        "embedded": embedded_js,
     })
+
+
+@router.get("/location/", response_class=HTMLResponse)
+def location(lat: float, lon: float, name: str = None, tz: str = None, theme: str = "auto", request: Request = None):
+    """Everything about one place on a single page: the weather now, the next two days hour by hour, each day of
+    the forecast, the weather worth knowing about, and the air. The page asks /api/models/outlook for it, in
+    the viewer's time zone (`tz` overrides the browser's), and draws it. `name` titles it (a pin's name);
+    `theme` is light, dark or auto (follow the device).
+
+    A HOT point (a watched location, or a watched map's pin) is served from its cached page instead, with the
+    forecast already in it and "now" filled in (see weather_radar.server.locationcache), for the viewer's zone:
+    `tz`, else the one the page remembered in a cookie. Sample-data requests (fixture=1) never are."""
+    theme = theme if theme in ("light", "dark") else "auto"
+    fixture = request is not None and request.query_params.get("fixture") == "1"
+    from urllib.parse import unquote
+    zone = tz or (unquote(request.cookies.get(TZ_COOKIE) or "") or None if request is not None else None)
+    if zone and not fixture:
+        from weather_radar.server import locationcache
+        try:
+            html = locationcache.serve(lat, lon, zone, name, tz, theme)
+            if html is not None:
+                return html
+            locationcache.note_zone(lat, lon, zone)
+        except Exception:
+            logger.warning("cached location page failed for %s,%s; serving it uncached", lat, lon, exc_info=True)
+    return location_page(lat, lon, script_json(name or ""), script_json(tz or ""), script_json(theme))
 

@@ -334,6 +334,22 @@ class _Writer:
             status = "error"
         return json.dumps({"status": status})
 
+    def write_location_file(self, path, data):
+        """Store one file of a hot location page (see lib/locationstore.py): atomically, only inside the
+        location root and only for a point that is still hot. Returns JSON {"status": ...}."""
+        from . import locationstore
+        return json.dumps({"status": locationstore.save(path, data)})
+
+    def add_location_zone(self, dirpath, zone, create=False):
+        """Keep a hot location's page for one more viewer time zone (`create`: make the point hot first)."""
+        from . import locationstore
+        return json.dumps({"status": locationstore.add_zone(dirpath, zone, bool(create))})
+
+    def drop_location(self, dirpath):
+        """Stop keeping a location page hot (remove its files)."""
+        from . import locationstore
+        return json.dumps({"status": locationstore.drop(dirpath)})
+
 
 def store_decoded(path, data):
     """Write one decoded forecast frame (lib/decoded.py) and drop the superseded ones, under the rules of the
@@ -372,6 +388,9 @@ def run_writer(ready_event=None):
     _CacheManager.register("watch", callable=writer.watch)
     _CacheManager.register("unwatch", callable=writer.unwatch)
     _CacheManager.register("list_watched", callable=writer.list_watched)
+    _CacheManager.register("write_location_file", callable=writer.write_location_file)
+    _CacheManager.register("add_location_zone", callable=writer.add_location_zone)
+    _CacheManager.register("drop_location", callable=writer.drop_location)
 
     mgr = _CacheManager(
         address=(CACHE_WRITER_HOST, CACHE_WRITER_PORT),
@@ -406,6 +425,9 @@ _CacheClient.register("fingerprint")
 _CacheClient.register("watch")
 _CacheClient.register("unwatch")
 _CacheClient.register("list_watched")
+_CacheClient.register("write_location_file")
+_CacheClient.register("add_location_zone")
+_CacheClient.register("drop_location")
 
 class WriterUnavailable(Exception):
     """Raised when the cache-writer process can't be reached, so callers can
@@ -538,6 +560,28 @@ def write_series_cache(path, blob, token, managed=False):
         return json.loads(_value(resp)).get("status", "error")
     except Exception:
         return "error"
+
+
+def _status(name, *args):
+    resp = _invoke(name, *args)
+    try:
+        return json.loads(_value(resp)).get("status", "error")
+    except Exception:
+        return "error"
+
+
+def write_location_file(path, data):
+    """Have the WRITER store one hot location page file (lib/locationstore). Returns the status string;
+    raises WriterUnavailable if the writer can't be reached."""
+    return _status("write_location_file", path, data)
+
+
+def add_location_zone(dirpath, zone, create=False):
+    return _status("add_location_zone", dirpath, zone, bool(create))
+
+
+def drop_location(dirpath):
+    return _status("drop_location", dirpath)
 
 
 def watch(url, all_models=None):

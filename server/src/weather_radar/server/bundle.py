@@ -62,6 +62,9 @@ def _bundle_key(model, lat, lon, width, height, kind):
     centers (float noise) map to one bundle; kind is included since it changes
     the ensemble. dt is deliberately NOT included (see module docstring)."""
     sig = f"{model}|{kind}|{round(lat, 6)}|{round(lon, 6)}|{round(width, 1)}|{round(height, 1)}"
+    from weather_radar.lib.nbm import content_version
+    if content_version(str(model)) > 1:          # (see nbm.CONTENT_VERSIONS; unlisted models keep their keys)
+        sig += f"|c{content_version(str(model))}"
     return hashlib.sha256(sig.encode()).hexdigest()[:16]
 
 
@@ -645,16 +648,23 @@ def _build_pass():
     for url in urls:
         _keep_hot(url)
     # Then, for the URLs kept hot for every model, every other model of the legend's dropdown, and (once those
-    # grids are loaded) each pin's location page, which reads them all.
+    # grids are loaded) the location page of every pin of every watched map, which reads them all.
     for url in urls:
         if url in every:
             for other in _other_model_urls(url):
                 _keep_hot(other)
-            try:
-                from weather_radar.server import pointseries
-                pointseries.warm_url(url, True)
-            except Exception:
-                logger.warning("location pre-warm failed for %s", url, exc_info=True)
+        try:
+            from weather_radar.server import pointseries
+            pointseries.warm_url(url, True)
+        except Exception:
+            logger.warning("location pre-warm failed for %s", url, exc_info=True)
+    # Last, the hot location pages' cached forecasts, from the series just warmed. ("Now" has its own loop, so
+    # it never waits for this; see locationcache.)
+    try:
+        from weather_radar.server import locationcache
+        locationcache.refresh_future(locationcache.hot_points(urls))
+    except Exception:
+        logger.warning("location page refresh failed", exc_info=True)
 
 
 def _run():
@@ -680,5 +690,10 @@ def start_builder():
             return
         _builder_thread = threading.Thread(target=_run, name="bundle-builder", daemon=True)
         _builder_thread.start()
+    try:
+        from weather_radar.server import locationcache
+        locationcache.start_now_loop()
+    except Exception:
+        logger.warning("could not start the location now loop", exc_info=True)
     logger.warning("bundle builder started (pid=%s interval=%.0fs)",
                    os.getpid(), BUILD_INTERVAL_SEC)

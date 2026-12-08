@@ -232,7 +232,23 @@ def outlook(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-
     quick. Attributes the sources have nothing for are listed in meta.missing."""
     from weather_radar.lib import outlook as _outlook
     from weather_radar.server.pointseries import outlook_series
+    if tz:
+        try:                                     # (a hot point's page is kept for each zone its viewers use)
+            from weather_radar.server import locationcache
+            locationcache.note_zone(lat, lon, tz)
+        except Exception:
+            logger.warning("could not note the zone of an outlook request", exc_info=True)
     return _outlook.build(outlook_series(lat, lon), lat, lon, time.time(), tz)
+
+
+@router.get("/now", response_class=JSONResponse)
+def now(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-180, le=180), tz: str = ""):
+    """Just the "now" of /outlook: {available, meta, now, air, today: {date, sunrise, sunset}}, the same values
+    the outlook gives, read from only the few forecast records around the present (see
+    weather_radar.server.pointnow, which also says how close "the same" is). meta.sources says where each
+    attribute came from: the point-series cache, the grid already in memory, or how many records were read."""
+    from weather_radar.server.pointnow import now_view
+    return now_view(lat, lon, time.time(), tz)
 
 
 # --- Point summary (/api/models/point) --------------------------------------
