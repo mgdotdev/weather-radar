@@ -403,12 +403,18 @@
           h("div", { class: "ww" }, x.wind_max === null ? "" : `Wind ${num(x.wind_max)} mph${x.compass ? " " + x.compass : ""}${x.gust_max !== null && x.gust_max > x.wind_max + 1 ? `, gusts ${num(x.gust_max)}` : ""}`,
             x.sunrise ? h("div", { class: "sun", text: `☀ ${at(fmt.clock, x.sunrise)} – ${x.sunset ? at(fmt.clock, x.sunset) : "—"}` }) : null));
         const label = i === 0 ? "Today" : `${at(fmt.dow, mid)} ${at(fmt.date, mid)}`;
-        const todays = d.hourly.filter((hr) => hr.t >= x.start && hr.t < x.end);
-        const panel = h("div", { class: `hours${open ? " open" : ""}`, id: panelId },
-          h("div", { class: "inner" },
-            todays.length ? hourStrip(todays, d.hourly[0].t, label) : h("div", { class: "none", text: "No hourly detail for this day." })));
+        // A day's hour strip is built the first time it's opened (most never are, and they're most of the page)
+        const inner = h("div", { class: "inner" });
+        const fill = () => {
+          if (inner.firstChild) return;
+          const todays = d.hourly.filter((hr) => hr.t >= x.start && hr.t < x.end);
+          inner.append(todays.length ? hourStrip(todays, d.hourly[0].t, label) : h("div", { class: "none", text: "No hourly detail for this day." }));
+        };
+        if (open) fill();
+        const panel = h("div", { class: `hours${open ? " open" : ""}`, id: panelId }, inner);
         const toggle = () => {                         // select a day to show its hours; again to hide them
           const show = !panel.classList.contains("open");
+          if (show) fill();
           panel.classList.toggle("open", show);
           row.setAttribute("aria-expanded", show ? "true" : "false");
           if (show) OPEN_DAYS.add(x.date); else OPEN_DAYS.delete(x.date);
@@ -443,10 +449,33 @@
     }
     // an amount of precipitation in inches, small ones too ("<0.01 in": the bars draw anything above 0.004)
     const amount = (x) => x < 0.01 ? "<0.01 in" : x < 1 ? `${x.toFixed(2)} in` : `${x.toFixed(1)} in`;
+    // A chart is drawn when it comes near the screen (on a phone all three start below it), and from then on at once
+    // (a refresh, a resize). Its card keeps its drawn height reserved meanwhile, so nothing around it moves.
+    const chartJobs = new Map();
+    const chartSeen = new Set();
+    const chartIO = "IntersectionObserver" in window
+      ? new IntersectionObserver((entries) => entries.forEach((e) => { if (e.isIntersecting) runChart(e.target); }), { rootMargin: "400px 0px" })
+      : null;
+    function runChart(host) {
+      const job = chartJobs.get(host);
+      if (chartIO) chartIO.unobserve(host);
+      chartSeen.add(host);
+      if (!job) return;
+      chartJobs.delete(host);
+      job();
+      host.style.minHeight = "";
+    }
+    function scheduleChart(host, job) {
+      chartJobs.set(host, job);
+      if (!chartIO || chartSeen.has(host)) { runChart(host); return; }
+      if (!host.firstChild) host.style.minHeight = `${(host.clientWidth < 420 ? 180 : 210) + 62}px`;
+      chartIO.observe(host);
+    }
+
     let LAST = null;
     function renderCharts(d) {
       const hours = d.hourly;
-      WRChart.draw(document.getElementById("chartTemp"), hours, d.daily, {
+      scheduleChart(document.getElementById("chartTemp"), () => WRChart.draw(document.getElementById("chartTemp"), hours, d.daily, {
         title: "Temperature and precipitation", curves: d.curves, lines: [{ key: "temp", label: "Temperature (°F)", color: "var(--temp)" }, { key: "feels", label: "Feels like (°F)", color: "var(--feels)", dash: "5 4" }],
         bars: [{ key: "precip", label: "Precipitation (in/hr)", color: "var(--rain)" }, { key: "snow", label: "Snowfall (in/hr)", color: "var(--gust)" }],
         tip: (x) => [`${num(x.temp)}°F, feels like ${num(x.feels)}°F`, `${x.condition || ""}`, x.precip > 0.004 ? `${inches(x.precip)}/hr${x.snow > 0.05 ? `, ${num(x.snow, 1)} in snow` : ""}` : "No precipitation"],
@@ -460,8 +489,8 @@
                   snow >= 0.004 ? `Snowfall ${amount(snow)}` : null,
                   rain < 0.004 && snow < 0.004 ? "No measurable precipitation" : null];
         },
-        summary: (hs) => `Temperature from ${num(Math.min(...hs.map((x) => x.temp).filter((v) => v !== null)))} to ${num(Math.max(...hs.map((x) => x.temp).filter((v) => v !== null)))} degrees Fahrenheit over the forecast. Use the arrow keys to read each hour, and Shift with the arrows to total a stretch.` });
-      WRChart.draw(document.getElementById("chartWind"), hours, d.daily, {
+        summary: (hs) => `Temperature from ${num(Math.min(...hs.map((x) => x.temp).filter((v) => v !== null)))} to ${num(Math.max(...hs.map((x) => x.temp).filter((v) => v !== null)))} degrees Fahrenheit over the forecast. Use the arrow keys to read each hour, and Shift with the arrows to total a stretch.` }));
+      scheduleChart(document.getElementById("chartWind"), () => WRChart.draw(document.getElementById("chartWind"), hours, d.daily, {
         title: "Wind", zero: true, arrows: true, curves: d.curves, lines: [{ key: "wind", label: "Wind (mph)", color: "var(--wind)" }, { key: "gust", label: "Gusts (mph)", color: "var(--gust)", dash: "5 4" }],
         tip: (x) => [`Wind ${num(x.wind)} mph${x.compass ? " from the " + x.compass : ""}`, `Gusts ${num(x.gust)} mph`],
         range: ({ hours: hs }) => {
@@ -473,15 +502,15 @@
                   g.length ? `Gusts up to ${num(Math.max(...g))} mph` : null,
                   from ? `Mostly from the ${from}` : null];
         },
-        summary: (hs) => `Wind speed up to ${num(Math.max(...hs.map((x) => x.wind).filter((v) => v !== null)))} miles per hour over the forecast, with arrows for the direction it blows. Use the arrow keys to read each hour, and Shift with the arrows to total a stretch.` });
-      WRChart.draw(document.getElementById("chartAir"), hours.filter((x) => x.aqi !== null), d.daily, {
+        summary: (hs) => `Wind speed up to ${num(Math.max(...hs.map((x) => x.wind).filter((v) => v !== null)))} miles per hour over the forecast, with arrows for the direction it blows. Use the arrow keys to read each hour, and Shift with the arrows to total a stretch.` }));
+      scheduleChart(document.getElementById("chartAir"), () => WRChart.draw(document.getElementById("chartAir"), hours.filter((x) => x.aqi !== null), d.daily, {
         title: "Air quality index", zero: true, curves: d.curves, lines: [{ key: "pm25", label: "PM2.5", color: "var(--temp)" }, { key: "ozone", label: "Ozone", color: "var(--gust)" }],
         tip: (x) => [`PM2.5 ${num(x.pm25)}, ozone ${num(x.ozone)}`],
         range: ({ hours: hs }) => [["PM2.5", "pm25"], ["Ozone", "ozone"]].map(([name, key]) => {
           const v = vals(hs, key);
           return v.length ? `${name} average ${num(mean(v))}, peak ${num(Math.max(...v))}` : null;
         }),
-        summary: () => "Air quality index over the next days. Use the arrow keys to read each hour, and Shift with the arrows to total a stretch." });
+        summary: () => "Air quality index over the next days. Use the arrow keys to read each hour, and Shift with the arrows to total a stretch." }));
     }
 
     function renderFootnote(d) {
@@ -547,9 +576,19 @@
         return;
       }
       msg.hidden = true; content.hidden = false;
-      renderHero(data); renderNotable(data); renderDaily(data); renderAir(data); renderFootnote(data);
+      // In stages, cheapest and highest first: the top is shown as soon as it's drawn (about a millisecond), the
+      // days on the next frame, the charts as they come near the screen. A newer load supersedes an older one's
+      // remaining stages.
+      const gen = ++DRAWS;
+      renderHero(data); renderNotable(data); renderAir(data); renderFootnote(data);
+      document.documentElement.classList.remove("preloading");
+      await nextFrame();
+      if (gen !== DRAWS) return;
+      renderDaily(data);
       renderCharts(data);
     }
+    let DRAWS = 0;
+    const nextFrame = () => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 0)));
 
     document.getElementById("title").textContent = LOCATION_NAME || "Location overview";
     document.title = (LOCATION_NAME ? LOCATION_NAME + " — " : "") + "Location overview";

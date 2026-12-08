@@ -190,6 +190,8 @@ def test_the_page_shows_every_section_from_the_data_with_no_errors(open_page):
     assert pg.locator("#hourly").count() == 0 and pg.locator("#daily .hours").count() == len(data["daily"])
     assert pg.locator("#daily .hours:visible").count() == 0                 # (the hours start out hidden)
     assert pg.locator("#chartTemp svg path").count() >= 2 and pg.locator("#chartWind svg path").count() >= 2
+    pg.locator("#chartAir").scroll_into_view_if_needed()                     # (a chart is drawn as it comes near the screen)
+    pg.wait_for_selector("#chartAir svg path", timeout=5000)
     assert not pg.locator("#airSection").is_hidden() and pg.locator("#chartAir svg path").count() >= 1
     assert o.errors == []
 
@@ -426,6 +428,45 @@ def test_a_reset_in_the_source_total_does_not_stall_the_running_totals():
                          "snowfall-amount": [(t0 + i * 3600, total(i)) for i in range(20)]}, LAT, LON, t0 + 600, "UTC")
     snow = out["accum"]["snow"]
     assert abs(snow[9][1] - 0.9) < 1e-9 and abs(snow[-1][1] - 1.8) < 1e-9 and abs(snow[10][1] - 0.9) < 1e-9
+
+
+def test_a_days_hours_are_built_when_it_is_first_opened(open_page):
+    o = open_page()
+    pg = o.pg
+    pg.wait_for_selector("#daily .day")
+    assert pg.locator("#daily .hours .hr").count() == 0                    # (none built while every day is closed)
+    pg.locator("#daily .day").nth(1).click()
+    pg.wait_for_selector("#daily .hours.open .hr")
+    n = pg.locator("#daily .hours .hr").count()
+    assert n > 0 and pg.locator("#daily .dayItem").nth(1).locator(".hr").count() == n   # (only that day's)
+    pg.locator("#daily .day").nth(1).click(); pg.locator("#daily .day").nth(1).click()  # closed and opened again:
+    assert pg.locator("#daily .hours .hr").count() == n                                # built once
+    assert o.errors == []
+
+
+def test_charts_off_the_screen_wait_for_it_with_their_room_kept(open_page):
+    o = open_page(width=390, height=640)
+    pg = o.pg
+    pg.wait_for_selector("#daily .day")
+    pg.wait_for_timeout(200)
+    for chart in ("chartTemp", "chartWind", "chartAir"):
+        assert pg.locator(f"#{chart} svg").count() == 0, chart              # (all below the fold on a phone)
+    reserved = pg.evaluate("document.getElementById('chartTemp').getBoundingClientRect().height")
+    pg.locator("#chartTemp").scroll_into_view_if_needed()
+    pg.wait_for_selector("#chartTemp svg path")
+    drawn = pg.evaluate("document.getElementById('chartTemp').getBoundingClientRect().height")
+    assert abs(drawn - reserved) < 30, (reserved, drawn)                    # (the room it took barely changes)
+    assert o.errors == []
+
+
+def test_the_top_is_drawn_and_shown_before_the_rest(open_page):
+    o = open_page(wait=False)
+    pg = o.pg
+    pg.wait_for_selector("#hero .temp", timeout=30000)
+    # (the hero and the notes come in the same task as the reveal; the days follow on a later frame)
+    assert pg.locator("#notable .note").count() >= 1 or pg.locator("#notable").inner_text() != ""
+    pg.wait_for_selector("#daily .day")
+    assert o.errors == []
 
 
 def test_the_page_asks_for_the_viewers_zone_and_the_place(open_page):
@@ -702,5 +743,7 @@ def test_ozone_is_with_the_current_conditions_and_the_air_section_is_only_the_ch
     assert str(whole(data["air"]["pm25"]["aqi"])) in tiles["PM2.5"] and data["air"]["pm25"]["category"] in tiles["PM2.5"]
     assert "Ozone" in tiles and str(whole(data["air"]["ozone"]["aqi"])) in tiles["Ozone"] and data["air"]["ozone"]["category"] in tiles["Ozone"]
     assert o.pg.locator("#air").count() == 0
+    o.pg.locator("#chartAir").scroll_into_view_if_needed()
+    o.pg.wait_for_selector("#chartAir svg", timeout=5000)
     assert o.pg.locator("#airSection #chartAir svg").count() == 1 and o.pg.locator("#airSection .card:not(.chart)").count() == 0
     assert o.errors == []
