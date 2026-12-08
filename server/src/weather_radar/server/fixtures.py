@@ -185,6 +185,15 @@ def _graph_series(kind, param, q):
     return _json({"type": "FeatureCollection", "features": feats})
 
 
+def _minute_series(kind, param, q):
+    """The graph page's minute series (api.models.minutes), from the sample values at every minute."""
+    spec = _spec(param, kind)
+    start, end = _window()
+    lat, lon = _num(q, "lat", 0), _num(q, "lon", 0)
+    values = [round(_value(spec, lat, lon, t, start), 2) for t in range(start, end + 1, 60)]
+    return _json({"uom": spec[0], "start": start, "step": 60, "values": values})
+
+
 _OUTLOOK_ATTRIBUTES = ("temperature", "dewpoint", "apparent-temperature", "relative-humidity", "sky-cover",
                        "wind-speed", "wind-gust", "visibility", "quantitative-precipitation", "snowfall-amount",
                        "pm25", "ozone")
@@ -250,6 +259,8 @@ def respond(path, query):
         return _now(query)
     if len(rest) == 3 and rest[1] == "params":
         return _graph_series(rest[0], rest[2], query)
+    if len(rest) == 4 and rest[1] == "params" and rest[3] == "minutes":
+        return _minute_series(rest[0], rest[2], query)
     return None
 
 

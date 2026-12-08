@@ -85,6 +85,75 @@ def models(model: str, param: str, lat: float, lon: float, dt: int = 0):
     return point_series(model, param, lat, lon, dt)
 
 
+@router.get("/{model}/params/{param}/minutes", response_class=JSONResponse)
+def minutes(model: str, param: str, lat: float, lon: float):
+    """The graph page's series: `param` at the point for EVERY MINUTE of the forecast window, as
+    {"uom", "start" (epoch s), "step": 60, "values": [value|null, ...]}, each to 0.01. The same spline and the
+    same blend of the nearest points as /{model}/params/{param} (see _minute_series), compact because a minute
+    series is ~16,000 values. Cached and pre-warmed like it."""
+    from weather_radar.server.pointseries import minute_series
+    return minute_series(model, param, lat, lon)
+
+
+MINUTE_STEP = 60
+MINUTE_DECIMALS = 2
+
+
+def _minute_series(kind, param, lat, lon):
+    """The minute series (see `minutes`): the point's blend of the nearest fitted points, evaluated at every minute
+    in ONE vectorized pass per point (a Python loop over 16,000 minutes x 12 points would take seconds). The blend
+    is _blended_point_series's (NBM) or _aqi_point_series's (air quality): same points, weights and clamps."""
+    import numpy as np
+    empty = {"uom": "", "start": None, "step": MINUTE_STEP, "values": []}
+    area = CoordinateArea(MapCoordinate(lat, lon), 1, 1)
+    if kind == "aqi":
+        from weather_radar.lib import aqi
+        fit = aqi.fit_area_dense(area, param)
+        if not fit:
+            return empty
+        near = sorted(((((p[1] - lat) ** 2 + (p[0] - lon) ** 2), sp)
+                       for p, sp in zip(fit["points"], fit["splines"]) if sp is not None), key=lambda t: t[0])[:_IDW_K]
+        if not near:
+            return empty
+        start, end, uom = int(fit["start"]), int(fit["end"]), "AQI"
+        ts = np.arange(start, end + 1, MINUTE_STEP, dtype=float)
+        num = np.zeros_like(ts)
+        wsum = 0.0
+        for d2, sp in near:
+            w = 1.0 / (d2 + _IDW_EPS)
+            num += w * np.clip(np.asarray(sp(ts), dtype=float), 0.0, None)
+            wsum += w
+        val = num / wsum
+    else:
+        ensemble = ensemble_class_for(kind)(area, param)
+        try:
+            models = list(ensemble.iter_points())
+        except Exception:
+            models = []
+        models = [m for m in models if getattr(m, "_spline", None) is not None]
+        if not models:
+            return empty
+        scored = sorted(((((m.model[2].lat - lat) ** 2 + (m.model[2].lon - lon) ** 2), m) for m in models),
+                        key=lambda t: t[0])[:_IDW_K]
+        start = int(min(m._start_epoch for _d, m in scored))
+        end = int(max(m._end_epoch for _d, m in scored))
+        uom = scored[0][1].model[4]
+        ts = np.arange(start, end + 1, MINUTE_STEP, dtype=float)
+        num, den = np.zeros_like(ts), np.zeros_like(ts)
+        for d2, m in scored:
+            y = np.asarray(m._spline(ts), dtype=float)
+            if m._nonneg:
+                y = np.where(y < 0, 0.0, y)
+            inside = (ts >= m._start_epoch) & (ts <= m._end_epoch) & np.isfinite(y)
+            w = 1.0 / (d2 + _IDW_EPS)
+            num += np.where(inside, w * y, 0.0)
+            den += np.where(inside, w, 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            val = np.where(den > 0, num / den, np.nan)
+    values = [None if not np.isfinite(v) else round(float(v), MINUTE_DECIMALS) for v in val]
+    return {"uom": uom, "start": start, "step": MINUTE_STEP, "values": values}
+
+
 # IDW params mirrored from the client raster (map.html buildField), so the
 # graph's blended point value matches what the heatmap paints there.
 _IDW_K = 12

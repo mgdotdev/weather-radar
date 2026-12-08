@@ -2,43 +2,56 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Forecast graph</title>
-	<script src='https://cdn.plot.ly/plotly-2.35.2.min.js'></script>
-  {{dark_mode}}
   <style>
-    /* Plotly's toolbar sits at the bottom center instead of the top-right corner, which
-       stays free (the map's pop-up window puts its close button there). The full-size
-       layout reserves a band under the axis labels for it (see `layout` below). */
-    body .modebar-container { top: auto !important; bottom: 6px; left: 0; right: 0; width: 100%; pointer-events: none; }
-    body .modebar { top: auto !important; right: auto !important; bottom: 0; left: 50%;
-      transform: translateX(-50%); pointer-events: auto;
-      /* one row: positioned at left:50% it would otherwise only get half the window to size
-         itself in, and wrap its buttons onto a second row in a narrow one */
-      width: max-content; max-width: 100%; white-space: nowrap; }
-    /* The toolbar's button tooltips open DOWNWARD by default, which from the bottom edge
-       would run off the page and make it scroll (scrollbars flickering as you hover).
-       Open them upward instead: the box above the button, its arrow pointing down. */
-    body .modebar-btn[data-title]:after { top: auto !important; bottom: 37px; }
-    body .modebar-btn[data-title]:before { top: auto !important; bottom: 25px;
-      border-bottom-color: transparent !important; border-top-color: #69738a !important; }
+    :root {
+      color-scheme: light;
+      --bg: #ffffff; --card: #ffffff; --fg: #1f2430; --muted: #5b6472; --line: #e3e6ec; --pill: rgba(255,255,255,0.75);
+      --c0: #dc6a1f; --c1: #9a6b3d; --c2: #2f8f83; --c3: #7a5ac8; --c4: #2b7bd6; --c5: #c62f3d; --c6: #5f6b76;
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #11151b; --card: #1a2029; --fg: #e6e9ef; --muted: #9ba5b4; --line: #2a323e; --pill: rgba(26,32,41,0.75);
+      --c0: #f0924d; --c1: #c9a27a; --c2: #4fc2b2; --c3: #a58cf0; --c4: #5aa3f0; --c5: #ff7b86; --c6: #a7b1bd;
+    }
+    * { box-sizing: border-box; }
     /* The graph fills the window exactly; nothing on this page should ever scroll. */
-    html, body { overflow: hidden; }
-    /* (Standards mode: Plotly's wrapper would otherwise be 0px tall, and the toolbar is placed from ITS bottom.) */
-    #graph .plot-container { height: 100%; }
-    /* Loading / error message over the plot (neutral grey: readable on the light plot and on the inverted dark one). */
+    html, body { overflow: hidden; margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--fg);
+                 font-family: -apple-system, system-ui, "Segoe UI", sans-serif; }
+    #graph { position: relative; padding: 0 12px 6px; }
+    #graph h3 { display: none; }                            /* (the page's own title names it) */
+    .chart svg { display: block; width: 100%; overflow: visible; touch-action: pan-y; -webkit-user-select: none; user-select: none;
+                 -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }
+    .chart svg:focus-visible { outline: 2px solid var(--c4); outline-offset: 2px; border-radius: 6px; }
+    .chart .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); padding: 2px 0 4px; }
+    .chart .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+    .tip { position: absolute; pointer-events: none; z-index: 3; background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+           box-shadow: 0 2px 10px rgba(0,0,0,.2); padding: 6px 9px; font-size: 12px; line-height: 1.4; white-space: nowrap; display: none;
+           -webkit-user-select: none; user-select: none; }
+    .tip b { display: block; margin-bottom: 1px; }
+    .tip .sub { color: var(--muted); }
+    .axis text { fill: var(--muted); font-size: 11px; }
+    html.ha .axis text { font-size: 10px; }
+    html.ha .chart .legend { font-size: 11px; }
+    /* Loading / error message over the graph. */
     #status { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 5; max-width: 80vw; text-align: center;
-              font-family: sans-serif; font-size: 15px; color: #777; pointer-events: none; }
+              font-size: 15px; color: var(--muted); pointer-events: none; }
     #status[hidden] { display: none; }
-    #status button { pointer-events: auto; margin-top: 10px; font: inherit; padding: 6px 16px; border-radius: 8px; border: 1px solid #aaa;
-                     background: #fff; color: #333; cursor: pointer; }
+    #status button { pointer-events: auto; margin-top: 10px; font: inherit; padding: 6px 16px; border-radius: 8px; border: 1px solid var(--line);
+                     background: var(--card); color: var(--fg); cursor: pointer; min-height: 40px; }
     #status .dots::after { content: ""; animation: dots 1.2s steps(4, end) infinite; }
     @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
     @media (prefers-reduced-motion: reduce) { #status .dots::after { animation: none; content: "..."; } }
   </style>
+  <script>
+    // (before the first paint: no flash of the wrong theme)
+    document.documentElement.dataset.theme = {{dark}} ? "dark" : "light";
+    if ({{is_ha}}) document.documentElement.classList.add("ha");
+  </script>
 </head>
 
-<body style="height: 100vh; width: 100vw; margin: 0px; padding: 0px;">
+<body>
 	<!-- Editable page title over the graph. Click to edit (commit on
 	     Enter/blur, cancel on Escape); DRAG the body to move it; drag the
 	     bottom-right grip to resize the font. Title text, position, and size
@@ -46,8 +59,8 @@
 	<div id="pageTitle" title="Click to edit · drag to move"
 	     style="position: fixed; top: 10px; left: 14px; z-index: 10;
 	            font-family: sans-serif; font-size: 20px; font-weight: 600;
-	            color: #222; cursor: text; max-width: 80vw; padding: 2px 16px 6px 4px;
-	            border-radius: 4px; background: rgba(255,255,255,0.6);
+	            color: var(--fg); cursor: text; max-width: 80vw; padding: 2px 16px 6px 4px;
+	            border-radius: 4px; background: var(--pill);
 	            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 	            user-select: none; touch-action: none;">
 	  <span id="pageTitleText"></span>
@@ -58,8 +71,8 @@
 	               line-height: 1; font-size: 11px; user-select: none;">◢</span>
 	</div>
 	<div id="status" role="status" aria-live="polite" hidden></div>
-	<div id='graph' style="height: 100vh; width: 100vw; margin: 0px; padding: 0px;"></div>
-</body>
+	<div id="graph" class="chart"></div>
+<script>{{chart_js}}</script>
 <script>
 
   // Forward ?token=… to same-origin API requests (credentialed/iframe access;
@@ -190,8 +203,8 @@
       // Sized in em so it tracks the title's current font-size.
       input.style.cssText =
         "font-family: inherit; font-size: inherit; font-weight: inherit;" +
-        "color: #222; border: 1px solid #bbb; border-radius: 4px;" +
-        "padding: 0 3px; box-sizing: border-box; background: #fff;" +
+        "color: var(--fg); border: 1px solid var(--line); border-radius: 4px;" +
+        "padding: 0 3px; box-sizing: border-box; background: var(--card);" +
         "min-width: 6em; width: 14em; max-width: 70vw; vertical-align: baseline;";
       // Removing the (focused) input fires `blur` SYNCHRONOUSLY, i.e. re-enters
       // commit while the first call is still removing it — so a "still has a
@@ -304,164 +317,27 @@
     render();
   })();
 
-  let layout = {}
-  let is_ha = {{is_ha}}
 
-  // Sizes scale with the window. Text and margins used to be fixed (24px type, 80/80/100/120
-  // margins; 12px type and a 70px top margin when compact), which left a 375x375 window
-  // 215x155px of data and a 320x240 one 160x20. The type size follows the SMALLER side of the
-  // window (a big window keeps its 24px, a small one shrinks gradually) and the margins follow
-  // the type size; the toolbar's band under the labels is a constant 34px, its icons don't scale.
-  function fit(v, lo, hi) { return Math.max(lo, Math.min(hi, v)) }
-  let dualAxis = false                                           // two units are plotted: the second one's axis is on the right
-  function sizing(w, h) {
-    const side = Math.min(w, h)
-    const f = is_ha ? fit(Math.round(side / 22), 9, 12) : fit(Math.round(side / 28), 9, 24)
-    return {
-      f,
-      l: Math.round(f * 3 + 8),                                   // y tick labels ("70", "-12.5")
-      r: dualAxis ? Math.round(f * 3 + 8)                         // (a second axis' tick labels)
-                  : Math.round(f * 1.6 + 6),                      // the last x label overhangs the plot's right edge
-      t: topMargin(w, h, is_ha ? fit(Math.round(side / 4), 34, 70) : fit(Math.round(side / 9), 34, 70)),
-      // two lines of x labels + a band for the toolbar. In a very short window (a small dashboard
-      // card, under 200px) the band would cost a fifth of the height, so the toolbar just
-      // overlays the labels while you hover it instead.
-      b: Math.round(f * 2.6 + 12 + (side >= 200 ? 34 : 0)),
-    }
-  }
-  // The title pill sits over the top-left of the plot; keep the plot's top (and its highest y
-  // label) below it. Only when the pill is up there: a title the user dragged elsewhere is
-  // not in the way. Never more than a third of the window.
-  function topMargin(w, h, base) {
-    const pill = document.getElementById("pageTitle")
-    if (!pill) return base
-    const r = pill.getBoundingClientRect()
-    return r.top < 60 ? Math.max(base, Math.min(Math.round(r.bottom + 8), Math.round(h / 3))) : base
-  }
-  function applySizing() {
-    const z = sizing(window.innerWidth, window.innerHeight)
-    layout.font = Object.assign({}, layout.font, { size: z.f })
-    layout.margin = { l: z.l, r: z.r, t: z.t, b: z.b }
-    return z
-  }
-
-  if (is_ha) {
-    Object.assign(
-      layout,
-      {
-        showlegend: true,
-        legend: {
-          orientation: "h",
-          yref: "container",
-          xref: "container",
-          x: 0.125,
-          y: 0.955,
-          xanchor: "left",
-          yanchor: "top",
-        },
-      }
-    )
-  }
-  else {
-    Object.assign(
-      layout,
-      {
-        showlegend: true,
-        legend: {
-          xanchor: "right",
-        },
-      }
-    )
-  }
-  layout.xaxis = Object.assign({}, layout.xaxis, { tickangle: 0, hoverformat: '%a %b %-d, %-I:%M %p' })   // (never rotate the date labels: they would be clipped)
-  const GRID = 'rgba(128,128,128,0.2)'
-  layout.xaxis.gridcolor = GRID
-  layout.yaxis = Object.assign({}, layout.yaxis, { gridcolor: GRID, zeroline: false })
-  layout.hovermode = 'x unified'                                       // one readout for every curve at the pointer's time
-  layout.colorway = ['#1f77b4', '#e8730c', '#2ca02c', '#c62f3d', '#8e5bc4', '#8c6d3f', '#d65fa6', '#5f6b76']
-  applySizing()
-
-  // Re-fit when the window changes size (a rotated tablet, a dashboard card reflowing, the
-  // map's pop-up window opening): `responsive` resizes the plot but not its type or margins.
-  let sizingTimer = null
-  function refit() {
-    clearTimeout(sizingTimer)
-    sizingTimer = setTimeout(function () {
-      if (!document.getElementById('graph').data) return          // not drawn yet
-      const z = applySizing()
-      Plotly.relayout('graph', { 'font.size': z.f, 'margin.l': z.l, 'margin.r': z.r, 'margin.t': z.t, 'margin.b': z.b })
-    }, 120)
-  }
-  window.addEventListener("resize", refit)
-  window.addEventListener("wr-title-layout", refit)               // the title was resized, edited or moved
-
-  let data = []
-  // Plotly's toolbar without the box/lasso select tools (nothing here can be selected) and its logo.
-  const plotConfig = { responsive: true, displaylogo: false, modeBarButtonsToRemove: ['select2d', 'lasso2d'] }
-
-  // responsive: re-lay-out when the window/iframe is resized (a Home Assistant card
-  // reflowing, a rotated tablet). Without it the plot keeps its load-time size.
-  Plotly.newPlot('graph', data, layout, plotConfig);
-
-  // The date axis names the weekday ("Wednesday, Dec 2"). A format with a newline keeps Plotly's
-  // own behaviour of printing the date line only on the first tick and where the day changes,
-  // so a "12:00" tick between two midnights stays a bare time. How much of the date fits depends
-  // on how the axis is zoomed and how much room it has, so the format is chosen from the axis as
-  // it is actually drawn and re-chosen whenever it is redrawn (zoom, pan, resize, new data):
-  //  * ticks closer than a day: a time, then the date on the first tick and on each new day;
-  //    ticks a day or more apart: just the date (a time on every one would only repeat itself);
-  //  * the weekday in full ("Wednesday, Dec 2") if every label clears its neighbours, else
-  //    abbreviated ("Wed Dec 2"), else stacked ("Wed" over "Dec 2"). Text widths and tick
-  //    positions are MEASURED, because when labels collide Plotly rotates every one of them.
-  function fitDateAxis() {
-    const gd = document.getElementById('graph')
-    const ax = gd._fullLayout && gd._fullLayout.xaxis
-    if (!ax || ax.type !== 'date' || !ax._vals || !ax._length) return
-    const f = gd._fullLayout.font.size
-    const ctx = fitDateAxis.ctx || (fitDateAxis.ctx = document.createElement('canvas').getContext('2d'))
-    ctx.font = f + 'px ' + (gd._fullLayout.font.family || 'sans-serif')
-    const w = (t) => ctx.measureText(t).width
-    const ticks = ax._vals.map((v) => ({ x: v.x, px: ax.l2p(v.x) }))
-      .filter((t) => t.px >= -1 && t.px <= ax._length + 1).sort((p, q) => p.px - q.px)
-    if (!ticks.length) return
-    const subDay = typeof ax.dtick === 'number' && ax.dtick < 86400000
-    const day = (x) => Math.floor(x / 86400000)           // (a date axis' internal value is local wall time)
-    const timeW = w('00:00')
-    // Widest possible text of each style (the longest weekday and month names).
-    const tiers = subDay ? [
-      { fmt: '%H:%M\n%A, %b %-d', date: w('Wednesday, Sep 28') },
-      { fmt: '%H:%M\n%a %b %-d', date: w('Wed Sep 28') },
-      { fmt: '%H:%M\n%a %-d', date: w('Wed 28') },
-    ] : [
-      { fmt: '%A, %b %-d', date: w('Wednesday, Sep 28') },
-      { fmt: '%a %b %-d', date: w('Wed Sep 28') },
-      { fmt: '%a\n%b %-d', date: Math.max(w('Wed'), w('Sep 28')) },
-    ]
-    const pad = f * 0.6
-    const fits = (tier) => {
-      const widths = ticks.map((t, i) => {
-        const dated = !subDay || i === 0 || day(t.x) !== day(ticks[i - 1].x)
-        return dated ? Math.max(tier.date, subDay ? timeW : 0) : timeW
-      })
-      for (let i = 1; i < ticks.length; i++) {
-        if ((widths[i - 1] + widths[i]) / 2 + pad > ticks[i].px - ticks[i - 1].px) return false
-      }
-      return true
-    }
-    const fmt = (tiers.find(fits) || tiers[tiers.length - 1]).fmt
-    if (ax.tickformat !== fmt) Plotly.relayout(gd, { 'xaxis.tickformat': fmt })    // (a second pass finds nothing to change)
-  }
-  document.getElementById('graph').on('plotly_afterplot', fitDateAxis)
+  // ---- The graph -----------------------------------------------------------
+  // Each curve is the point's MINUTE series (/api/models/{kind}/params/{param}/minutes): the forecast spline at
+  // every minute, to 0.01. The readout snaps to the minute; a span (drag; on touch, hold then slide) is summarised;
+  // a tap in it zooms there and a double tap zooms back out (see chart.js). All curves share one axis, drawn as the
+  // location page draws temperature and "feels like": each its own color, the second and later ones dashed.
+  const LAT = {{starting_latitude}}
+  const LON = {{starting_longitude}}
+  const MODELS = {{weather_models}}
+  const COLORS = ["var(--c0)", "var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c5)", "var(--c6)"]
+  const DASHES = [null, "5 4", "2 3", "8 3 2 3"]
 
   // "temperature" -> "Temperature", "wind-speed" -> "Wind speed"
   function pretty(param) {
     const t = String(param).replace(/[-_]+/g, ' ').trim()
     return t.charAt(0).toUpperCase() + t.slice(1)
   }
-
   // the unit as the sources spell it -> as it is written ("degF" -> "°F")
-  const UNITS = { degF: '°F', degC: '°C', degK: 'K' }
-  const nice = (u) => UNITS[u] || u
+  const UNITS = { degF: '°F', degC: '°C', degK: 'K', percent: '%' }
+  const nice = (u) => UNITS[u] || u || ''
+  const two = (v) => (v === null || v === undefined || !Number.isFinite(v)) ? '—' : v.toFixed(2)
 
   const statusEl = document.getElementById('status')
   function showStatus(text, retry) {
@@ -479,87 +355,118 @@
     statusEl.hidden = false
   }
 
-  // One curve's series: {param, unit, x, y}, or null when the point has no data for it. Throws when the request fails.
-  async function fetchSeries(lat, lon, dt, model, param) {
-    const url = `/api/models/${encodeURIComponent(model)}/params/${encodeURIComponent(param)}`
-    const r = await fetch(`${url}?lat=${lat}&lon=${lon}&dt=${dt}`)
+  // One curve: {model, param, unit, start, step, values}, or null when the point has no data for it. Throws when
+  // the request fails.
+  async function fetchMinutes(model, param) {
+    const url = `/api/models/${encodeURIComponent(model)}/params/${encodeURIComponent(param)}/minutes`
+    const r = await fetch(`${url}?lat=${LAT}&lon=${LON}`)
     if (!r.ok) throw new Error(`HTTP ${r.status}`)
     const res = await r.json()
-    // No data for this point/parameter (e.g. outside the grid): skip the curve instead of leaving a blank page.
-    if (!res || !Array.isArray(res.features) || res.features.length === 0) return null
-    // `time` is UTC epoch milliseconds. Wrap in a JS Date so Plotly renders the axis in the USER'S
-    // BROWSER-LOCAL timezone (Plotly formats Date objects in local time), not a server-side or fixed zone.
-    return {
-      param,
-      unit: res.features[0]["properties"]["uom"],
-      x: res.features.map((f) => new Date(f["properties"]["time"])),
-      y: res.features.map((f) => f["properties"][param]),
+    if (!res || !Array.isArray(res.values) || !res.values.length || res.start === null) return null
+    return { model, param, unit: res.uom, start: res.start, step: res.step || 60, values: res.values }
+  }
+
+  // The local days (the viewer's own zone) the records cover: [{start, end}], to mark and name on the axis.
+  function localDays(t0, t1) {
+    const out = []
+    const d = new Date(t0 * 1000); d.setHours(0, 0, 0, 0)
+    while (d.getTime() / 1000 <= t1) {
+      const start = d.getTime() / 1000
+      d.setDate(d.getDate() + 1)
+      out.push({ start, end: d.getTime() / 1000 })
+    }
+    return out
+  }
+
+  let STATE = null                     // {curves, records, days, notes}
+
+  // The curves as the chart's records: one per minute that any curve has, {t, c0, c1, ...} (null where a curve
+  // has nothing at that minute).
+  function toRecords(curves) {
+    const byT = new Map()
+    curves.forEach((c, i) => {
+      c.values.forEach((v, k) => {
+        const t = c.start + k * c.step
+        let r = byT.get(t)
+        if (!r) { r = { t }; for (let j = 0; j < curves.length; j++) r[`c${j}`] = null; byT.set(t, r) }
+        r[`c${i}`] = v
+      })
+    })
+    return [...byT.values()].sort((a, b) => a.t - b.t)
+  }
+
+  // A stretch's summary, per curve: what fell in it for an accumulation (a running total: the rise across it),
+  // else its low, high and average.
+  function rangeLines(curves, hs) {
+    return curves.map((c, i) => {
+      const key = `c${i}`, xs = hs.map((x) => x[key]).filter((v) => v !== null && Number.isFinite(v))
+      if (!xs.length) return null
+      const name = pretty(c.param), u = nice(c.unit)
+      if (c.model === 'accumulation') return `${name}: ${two(Math.max(0, xs[xs.length - 1] - xs[0]))} ${u} in this stretch`
+      const avg = xs.reduce((n, v) => n + v, 0) / xs.length
+      return `${name}: ${two(Math.min(...xs))}–${two(Math.max(...xs))} ${u}, average ${two(avg)}`
+    })
+  }
+
+  function titleBottom() {
+    const t = document.getElementById('pageTitle')
+    if (!t) return 0
+    const r = t.getBoundingClientRect()
+    return r.top < window.innerHeight / 2 ? r.bottom : 0          // (a title moved down over the plot leaves it be)
+  }
+
+  function draw() {
+    if (!STATE) return
+    const host = document.getElementById('graph')
+    const top = Math.round(titleBottom() + 6)
+    host.style.paddingTop = `${top}px`
+    const { curves, records, days } = STATE
+    const lines = curves.map((c, i) => ({ key: `c${i}`, label: `${pretty(c.param)} (${nice(c.unit)})`,
+                                         color: COLORS[i % COLORS.length], dash: DASHES[Math.min(i, DASHES.length - 1)] }))
+    const legendH = 24, height = Math.max(120, window.innerHeight - top - legendH - 10)
+    WRChart.draw(host, records, days, {
+      title: '', clock: true, minZoom: 30 * 60, height, lines,
+      tip: (x) => curves.map((c, i) => `${pretty(c.param)}: ${two(x[`c${i}`])} ${nice(c.unit)}`),
+      range: ({ hours: hs }) => rangeLines(curves, hs),
+      summary: () => `${curves.map((c) => pretty(c.param)).join(', ')} over the forecast. Use the arrow keys to read each minute, and Shift with the arrows to summarise a stretch.`,
+    })
+    // a note for anything that couldn't be drawn
+    if (STATE.notes.length) {
+      const legend = host.querySelector('.legend')
+      if (legend) legend.append(Object.assign(document.createElement('span'), { className: 'note', textContent: STATE.notes.join('. ') }))
     }
   }
 
   async function load() {
-    let dt = {{dt}}
-    let lat = {{starting_latitude}}
-    let lon = {{starting_longitude}}
-    let models = {{weather_models}}
     showStatus('Loading the forecast')
     const wanted = []
-    for (const model of Object.keys(models)) for (const param of models[model]) wanted.push([model, param])
-
-    // every curve at once (they used to load one after another)
+    for (const model of Object.keys(MODELS)) for (const param of MODELS[model]) wanted.push([model, param])
     const results = await Promise.all(wanted.map(([model, param]) =>
-      fetchSeries(lat, lon, dt, model, param).catch((e) => { console.warn(`${model}/${param}: ${e.message}`); return { failed: param } })))
+      fetchMinutes(model, param).catch((e) => { console.warn(`${model}/${param}: ${e.message}`); return { failed: param } })))
     const failed = results.filter((r) => r && r.failed).map((r) => r.failed)
-    const series = results.filter((r) => r && !r.failed)
-    const missing = wanted.map((w) => w[1]).filter((p) => !series.some((r) => r.param === p) && !failed.includes(p))
-    for (const p of missing) console.warn(`no forecast data for ${p} at ${lat},${lon}`)
-
-    if (failed.length && !series.length) { showStatus("Couldn't load the forecast.", load); return }
+    const curves = results.filter((r) => r && !r.failed)
+    const missing = wanted.map((w) => w[1]).filter((p) => !curves.some((r) => r.param === p) && !failed.includes(p))
+    if (failed.length && !curves.length) { showStatus("Couldn't load the forecast.", load); return }
+    if (!curves.length) { showStatus('No forecast data for this point.'); return }
     statusEl.hidden = true
-
-    // Curves in different units (°F and mph) on one axis squash each other: with exactly two units, the second goes
-    // on its own axis at the right, and each axis' numbers are coloured like its first curve.
-    const units = [...new Set(series.map((r) => r.unit))]
-    dualAxis = units.length === 2
-    const color = (i) => layout.colorway[i % layout.colorway.length]
-    data.length = 0
-    series.forEach((r, i) => {
-      data.push({
-        x: r.x, y: r.y, type: 'scatter', mode: 'lines',
-        name: `${pretty(r.param)} (${nice(r.unit)})`,
-        line: { width: 2.5, color: color(i) },
-        yaxis: dualAxis && r.unit === units[1] ? 'y2' : 'y',
-        hovertemplate: `%{y:.4~r} ${nice(r.unit)}<extra>${pretty(r.param)}</extra>`,
-      })
-    })
-    layout.yaxis = Object.assign({}, layout.yaxis, { tickfont: {} })
-    delete layout.yaxis2
-    if (dualAxis) {
-      const first = (u) => color(series.findIndex((r) => r.unit === u))
-      layout.yaxis.tickfont = { color: first(units[0]) }
-      layout.yaxis2 = { overlaying: 'y', side: 'right', showgrid: false, zeroline: false, tickfont: { color: first(units[1]) } }
-    }
-
-    // A dotted "Now" line when the forecast spans the present moment, and a note for anything we couldn't draw.
-    const stamps = series.flatMap((r) => [r.x[0].getTime(), r.x[r.x.length - 1].getTime()])
-    const now = Date.now()
-    const withNow = stamps.length && now > Math.min(...stamps) && now < Math.max(...stamps)
-    layout.shapes = withNow ? [{ type: 'line', xref: 'x', yref: 'paper', x0: new Date(now), x1: new Date(now), y0: 0, y1: 1,
-                                 line: { color: 'rgba(128,128,128,0.8)', width: 1, dash: 'dot' } }] : []
-    layout.annotations = []
-    if (withNow) layout.annotations.push({ x: new Date(now), xref: 'x', y: 0, yref: 'paper', yanchor: 'bottom', xanchor: 'left', xshift: 4, text: 'Now',
-                                           showarrow: false, font: { size: Math.max(9, layout.font.size - 2), color: '#888' } })
     const notes = []
-    if (missing.length) notes.push(`No forecast data for ${missing.join(", ")} at this point`)
-    if (failed.length) notes.push(`Couldn't load ${failed.join(", ")}`)
-    if (notes.length) layout.annotations.push({
-      text: notes.join(". "), xref: 'paper', yref: 'paper', x: 0.5, y: data.length ? 1.04 : 0.5,
-      showarrow: false, font: { size: data.length ? 13 : 18 } })
-    if (!data.length) showStatus('No forecast data for this point.')
-
-    applySizing()
-    Plotly.react('graph', data, layout, plotConfig)
+    if (missing.length) notes.push(`No forecast data for ${missing.map(pretty).join(', ')} at this point`)
+    if (failed.length) notes.push(`Couldn't load ${failed.map(pretty).join(', ')}`)
+    const records = toRecords(curves)
+    STATE = { curves, records, days: localDays(records[0].t, records[records.length - 1].t), notes }
+    draw()
   }
-  document.addEventListener("DOMContentLoaded", load)
+
+  // Redraw when the window changes size (a rotated tablet, a dashboard card reflowing), or the title moves.
+  let redrawTimer = null, lastSize = `${window.innerWidth}x${window.innerHeight}`
+  window.addEventListener('resize', () => {
+    const size = `${window.innerWidth}x${window.innerHeight}`
+    if (size === lastSize) return
+    lastSize = size
+    clearTimeout(redrawTimer); redrawTimer = setTimeout(draw, 120)
+  })
+  window.addEventListener('wr-title-layout', () => { clearTimeout(redrawTimer); redrawTimer = setTimeout(draw, 60) })
+  document.addEventListener('DOMContentLoaded', load)
 </script>
+</body>
 </html>

@@ -9,9 +9,9 @@ computes the series as before and saves it for the next request (any worker).
 PRE-WARM — the bundle builder calls warm_url() for every watched URL, which
 keeps these series ready for exactly:
   * a watched MAP url:  the points on its map (its ``pins``), for the map's
-    current layer only — what a pin's graph button opens; and, when the URL is
-    kept hot for EVERY model, each pin's whole location page (OUTLOOK_SOURCES);
-  * a watched GRAPH url: the explicit (models, lat, lon, dt) it names;
+    current layer only — the minute series a pin's graph button opens and the
+    hourly one; and each pin's whole location page (OUTLOOK_SOURCES);
+  * a watched GRAPH url: the minute series of the (models, lat, lon) it names;
   * a watched LOCATION url (/location/?lat=&lon=): every series its page reads.
 Nothing else is warmed; any other point/attribute is computed on first request
 and cached from then on.
@@ -26,33 +26,37 @@ from weather_radar.lib import seriescache
 
 logger = logging.getLogger(__name__)
 
-# The steps a pin's graph is opened at: the graph page's default dt, and hourly (the step the daily forecast
-# cards, linked from the location page, read).
-GRAPH_DEFAULT_DT = 450
-PIN_STEPS = (GRAPH_DEFAULT_DT, 3600)
+# What a pin's buttons read: its graph's minute series (see minute_series) and the hourly series (the step the
+# daily forecast cards, linked from the location page, read).
+PIN_HOURLY = 3600
+
+
+MINUTES = ":minutes"          # a kind with this suffix is the graph's minute series (api.models._minute_series)
+MINUTE_STEP = 60
+
+
+def _base_kind(kind):
+    return str(kind)[:-len(MINUTES)] if str(kind).endswith(MINUTES) else kind
 
 
 def _token(kind, param):
     """Current data-version token for this attribute (None if unknown)."""
     try:
         from weather_radar.server.bundle import _source_token
-        return _source_token(param, kind)
+        return _source_token(param, _base_kind(kind))
     except Exception:
         return None
 
 
-def _graph_dt(q):
-    """The map URL's `graph.dt` (a positive number of seconds), else None."""
-    try:
-        v = float(q["graph.dt"][0])
-    except (KeyError, IndexError, ValueError):
-        return None
-    return v if v > 0 else None
-
-
 def _compute(kind, param, lat, lon, dt):
     from weather_radar.server.api import models as api
+    if str(kind).endswith(MINUTES):
+        return api._minute_series(_base_kind(kind), param, lat, lon)
     return api._point_series(kind, param, lat, lon, dt)
+
+
+def _has_data(result):
+    return bool(result and (result.get("features") or result.get("values")))
 
 
 def _store(path, data, token, managed):
@@ -85,13 +89,19 @@ def point_series(kind, param, lat, lon, dt):
         if hit is not None:
             return hit
     result = _compute(kind, param, lat, lon, dt)
-    if result and result.get("features"):
+    if _has_data(result):
         # Read the token AFTER computing: it labels the data actually used (and
         # exists even on the first request, before the source was on disk).
         tok = _token(kind, param)
         if tok is not None:
             _store_in_background(path, result, tok)
     return result
+
+
+def minute_series(kind, param, lat, lon):
+    """The graph page's minute series (see api.models.minutes), from the cache when current, else computed (and
+    cached): point_series under the kind `<kind>:minutes`, so it is never mistaken for a 60 s point series."""
+    return point_series(str(kind) + MINUTES, param, lat, lon, MINUTE_STEP)
 
 
 # --- The location outlook ---------------------------------------------------
@@ -204,12 +214,10 @@ def targets_for_url(url, all_models=False):
                 lat, lon = float(f[0]), float(f[1])
             except (ValueError, IndexError):
                 continue
-            # The pin's graph button opens the graph at ITS time step: the map's `graph.dt`
-            # when set (see map.html graphNamespaceParams), else the graph page's default.
-            graph_dt = int(_graph_dt(q) or GRAPH_DEFAULT_DT)
-            for dt in (graph_dt,) + tuple(s for s in PIN_STEPS if s != GRAPH_DEFAULT_DT):
-                for attr in attrs:
-                    out.append((kind, attr, lat, lon, dt))
+            # The pin's graph button opens a graph of the minute series; the forecast cards read hourly.
+            for attr in attrs:
+                out.append((kind + MINUTES, attr, lat, lon, MINUTE_STEP))
+                out.append((kind, attr, lat, lon, PIN_HOURLY))
             if all_models:
                 out.extend(location_targets(lat, lon))            # the pin's location button
     elif parts == ["location"]:
@@ -222,11 +230,10 @@ def targets_for_url(url, all_models=False):
             models = json.loads(q.get("models", ["{}"])[0])
         except ValueError:
             models = {}
-        dt = int(num("dt") or GRAPH_DEFAULT_DT)
-        if lat is not None and lon is not None and isinstance(models, dict):
+        if lat is not None and lon is not None and isinstance(models, dict):     # (a graph reads minute series)
             for kind, attrs in models.items():
                 for attr in (attrs if isinstance(attrs, list) else []):
-                    out.append((str(kind), str(attr), lat, lon, dt))
+                    out.append((str(kind) + MINUTES, str(attr), lat, lon, MINUTE_STEP))
 
     seen, uniq = set(), []
     for t in out:
@@ -253,7 +260,7 @@ def warm(kind, param, lat, lon, dt):
         _store(path, entry["data"], entry["token"], True)
         return "marked"
     result = _compute(kind, param, lat, lon, dt)
-    if not result or not result.get("features"):
+    if not _has_data(result):
         return "empty"
     _store(path, result, _token(kind, param) or token, True)
     return "built"

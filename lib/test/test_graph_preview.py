@@ -82,16 +82,19 @@ def _wait_src(pg, js, timeout=8000):
                          " return new Function('src', 'return ' + js)(s) }", arg=js, timeout=timeout)
 
 
+_CURVES = "#graph svg path[stroke-width='2']"     # (each curve the graph page's chart draws)
+
+
 def _traces(pg):
     """How many curves the REAL graph page has drawn inside the iframe."""
-    return pg.evaluate("""() => { try { const g = document.getElementById('frame').contentDocument.getElementById('graph')
-        return g && g.data ? g.data.length : -1 } catch (_) { return -1 } }""")
+    return pg.evaluate("""(sel) => { try { return document.getElementById('frame').contentDocument.querySelectorAll(sel).length }
+        catch (_) { return -1 } }""", _CURVES)
 
 
 def _wait_traces(pg, n, timeout=30000):
-    pg.wait_for_function("""(n) => { try { const g = document.getElementById('frame').contentDocument.getElementById('graph')
-        return !!(g && g.data && g.data.length === n && g.data.every(t => t.x && t.x.length > 0)) } catch (_) { return false } }""",
-                         arg=n, timeout=timeout)
+    pg.wait_for_function("""([sel, n]) => { try { const ps = [...document.getElementById('frame').contentDocument.querySelectorAll(sel)]
+        return ps.length === n && ps.every((p) => (p.getAttribute('d') || '').length > 20) } catch (_) { return false } }""",
+                         arg=[_CURVES, n], timeout=timeout)
 
 
 def _models(pg):
@@ -192,8 +195,7 @@ class TestCurves:
         assert pg.is_checked("#ha") and pg.input_value("#title") == "Home" and pg.input_value("#dt") == "900"
         assert float(pg.input_value("#lat")) == pytest.approx(47.77877)
         _wait_traces(pg, 2)
-        size = pg.evaluate("document.getElementById('frame').contentDocument.getElementById('graph').layout.font.size")
-        assert 9 <= size <= 12                                          # the compact layout's text (it scales with the frame, capped at 12)
+        assert pg.evaluate("document.getElementById('frame').contentDocument.documentElement.classList.contains('ha')")   # (compact)
         assert errors == []
 
     def test_import_of_the_url_a_pin_button_opens(self, pv):
@@ -219,31 +221,29 @@ class TestCurves:
 
 
 class TestLook:
-    def _style_text(self, pg):
-        return pg.evaluate("[...document.getElementById('frame').contentDocument.querySelectorAll('style')]"
-                           ".map(s => s.textContent).join(' ')")
+    def _theme(self, pg):
+        return pg.evaluate("document.getElementById('frame').contentDocument.documentElement.dataset.theme")
 
-    def test_dark_mode_toggles_the_pages_inversion_filter(self, pv):
+    def test_dark_mode_toggles_the_pages_theme(self, pv):
         open_preview, _ = pv
         pg = open_preview()
         _wait_traces(pg, 1)
-        assert "invert(75%)" in self._style_text(pg)
+        assert self._theme(pg) == "dark"
         pg.uncheck("#dark")
         _wait_src(pg, "src.includes('dark_mode=false')")
         _wait_traces(pg, 1)
-        assert "invert(75%)" not in self._style_text(pg)
+        assert self._theme(pg) == "light"
 
     def test_the_compact_layout_really_changes_the_graph(self, pv):
         open_preview, _ = pv
         pg = open_preview()
         _wait_traces(pg, 1)
-        layout = lambda k: pg.evaluate(f"document.getElementById('frame').contentDocument.getElementById('graph').layout.{k}")
-        assert layout("legend.orientation") != "h"                      # the full layout: a legend box in the plot's corner
+        compact = lambda: pg.evaluate("document.getElementById('frame').contentDocument.documentElement.classList.contains('ha')")
+        assert not compact()
         pg.check("#ha")
         _wait_src(pg, "src.includes('ha=true')")
         _wait_traces(pg, 1)
-        assert layout("legend.orientation") == "h"                      # the compact one: a legend row across the top...
-        assert 9 <= layout("font.size") <= 12                           # ...with Home-Assistant sized text (scaled to the frame, capped at 12)
+        assert compact()
 
 
 class TestPlotFollowsTheFrame:
@@ -253,7 +253,7 @@ class TestPlotFollowsTheFrame:
 
     def _plot_width(self, pg):
         return pg.evaluate("""() => { try { const d = document.getElementById('frame').contentDocument
-            return d.querySelector('#graph .main-svg').getBoundingClientRect().width } catch (_) { return -1 } }""")
+            return d.querySelector('#graph svg').getBoundingClientRect().width } catch (_) { return -1 } }""")
 
     def test_resizing_the_card_resizes_the_plot(self, pv):
         open_preview, errors = pv
@@ -261,10 +261,10 @@ class TestPlotFollowsTheFrame:
         pg.select_option("#mode", "sections"); pg.uncheck("#fit")
         pg.fill("#fw", "480"); pg.fill("#fh", "320")
         _wait_traces(pg, 1)
-        assert self._plot_width(pg) == pytest.approx(480, abs=2)
+        assert self._plot_width(pg) == pytest.approx(480 - 24, abs=2)    # (the frame, less the chart's side padding)
         pg.fill("#fw", "720")                                           # the iframe is resized, NOT reloaded
         pg.wait_for_function("""() => { try { const d = document.getElementById('frame').contentDocument
-            return Math.abs(d.querySelector('#graph .main-svg').getBoundingClientRect().width - 720) < 3 } catch (_) { return false } }""",
+            return Math.abs(d.querySelector('#graph svg').getBoundingClientRect().width - (720 - 24)) < 3 } catch (_) { return false } }""",
                              timeout=8000)
         assert errors == []
 
@@ -370,9 +370,9 @@ class TestSampleData:
         open_preview, _ = pv
         pg = open_preview()
         _wait_traces(pg, 1)
-        n, uom = pg.evaluate("""() => { const g = document.getElementById('frame').contentDocument.getElementById('graph')
-            return [g.data[0].x.length, g.data[0].name] }""")
-        assert n == 72 * 8 + 1 and "°F" in uom                       # 72 h at the default 450 s step (the series' "degF", as written)
+        asked = [p for p, _q in open_preview.seen if p.startswith("/api/models/")]
+        assert asked and all(p.endswith("/minutes") for p in asked)          # (the graph's minute series)
+        assert "°F" in pg.evaluate("document.getElementById('frame').contentDocument.querySelector('#graph .legend').textContent")
 
     def test_turning_it_off_drops_the_flag_from_the_frame(self, pv):
         open_preview, _ = pv

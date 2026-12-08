@@ -192,6 +192,20 @@ def client(store):
     return TestClient(a)
 
 
+def test_a_cached_page_never_shows_the_gathering_message_and_the_uncached_one_does(store):
+    import re
+    store.refresh({(LAT, LON): {ZONE}})
+    hot = locationcache.serve(LAT, LON, ZONE)
+    assert re.search(r'<div id="msg"[^>]* hidden>', hot)                       # (hidden before any script runs)
+    from weather_radar.server import app
+    cold = app.location(lat=LAT, lon=LON)
+    assert re.search(r'<div id="msg"[^>]*>Gathering', cold) and not re.search(r'<div id="msg"[^>]* hidden>', cold)
+    # and before the first paint (in <head>): the theme, and (only with the forecast in the page) held unseen
+    head_hot, head_cold = hot.split("</head>")[0], cold.split("</head>")[0]
+    assert 'root.setAttribute("data-theme"' in head_hot and 'root.setAttribute("data-theme"' in head_cold
+    assert 'classList.add("preloading")' in head_hot and 'classList.add("preloading")' not in head_cold
+
+
 def test_the_route_serves_the_cached_page_for_the_remembered_zone_and_notes_new_ones(client, store):
     store.refresh({(LAT, LON): {ZONE}})
     url = f"/location/?lat={LAT}&lon={LON}&name=Home"
@@ -243,6 +257,8 @@ def test_the_cached_page_draws_without_asking_and_drops_what_is_past(browser, st
     pg.goto(f"http://wr.test/location/?lat={LAT}&lon={LON}&name=Home", wait_until="load")
     pg.wait_for_selector("#content:not([hidden]) #hero .temp", timeout=15000)
     assert not any("/api/models/outlook" in u for u in asked) and errors == []
+    assert pg.evaluate("document.getElementById('msg').hidden")
+    assert pg.evaluate("[document.documentElement.classList.contains('preloading'), getComputedStyle(document.body).visibility]") == [False, "visible"]
     first = pg.evaluate("LAST.hourly[0].t")
     assert first == int(time.time() // 3600 * 3600)                      # the past three hours are gone
     assert pg.evaluate("LAST.daily.every((d) => d.end > Date.now() / 1000)")
@@ -271,3 +287,24 @@ def test_the_writer_owns_the_location_files(writer_store):
     assert locationstore.read_json(locationstore.now_path(d)) == {"x": 1}
     assert cw.write_location_file("/etc/passwd", b"no") == "error"                  # (only inside the root)
     assert cw.drop_location(d) == "ok" and not locationstore.is_hot(d)
+
+
+def test_the_first_frame_of_a_cached_dark_page_is_the_finished_page_on_its_dark_background(browser, store):
+    """No flash: not the bare page before it is drawn, and not a light page before the dark theme is set."""
+    store.refresh({(LAT, LON): {ZONE}})
+    html = locationcache.serve(LAT, LON, ZONE, theme="dark")
+    ctx = browser.new_context(viewport={"width": 800, "height": 600})
+    pg = ctx.new_page()
+    # (every animation frame from the very first: is the body shown, the page's background, is the forecast drawn)
+    pg.add_init_script("""window.__frames = []; (function tick() { try { if (document.body) window.__frames.push([
+        getComputedStyle(document.body).visibility, getComputedStyle(document.documentElement).backgroundColor,
+        !!document.querySelector('#hero .temp')]) } catch (e) {} requestAnimationFrame(tick) })()""")
+    ctx.route("http://wr.test/**", lambda r: r.fulfill(body=html, content_type="text/html") if "/location/" in r.request.url
+              else r.fulfill(status=503, body=""))
+    pg.goto(f"http://wr.test/location/?lat={LAT}&lon={LON}", wait_until="load")
+    pg.wait_for_timeout(300)
+    frames = pg.evaluate("window.__frames")
+    shown = [f for f in frames if f[0] == "visible"]
+    assert shown and all(f[2] for f in shown)                              # (never shown before it's drawn)
+    assert {f[1] for f in frames} == {"rgb(17, 21, 27)"}                    # (dark from the first frame)
+    ctx.close()

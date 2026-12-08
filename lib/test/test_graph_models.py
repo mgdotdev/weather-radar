@@ -1,6 +1,6 @@
 """The graph page's `models` parameter: what it accepts, and that a crafted one can't run script in the page.
 
-It used to be written into the page's script exactly as it came (`let models = {{weather_models}}`), so a URL like
+It used to be written into the page's script exactly as it came (`const MODELS = {{weather_models}}`), so a URL like
 /graph/?models={}</script><script>...</script> ran that script with the page's token in hand.
 """
 import json
@@ -18,7 +18,7 @@ def _page(models, **kw):
 
 
 def _script_value(html):
-    m = re.search(r"let models = (.*)\n", html)
+    m = re.search(r"const MODELS = (.*)\n", html)
     return json.loads(m.group(1))
 
 
@@ -74,8 +74,8 @@ def test_the_value_in_the_script_cannot_close_the_script_even_if_a_name_rule_wer
 
 def test_every_other_value_in_the_graph_script_is_a_number_or_a_fixed_word():
     html = _page('{"observation": ["temperature"]}', dark_mode=False, dt=900, ha=True)
-    assert "let dt = 900\n" in html and "let lat = 48.1\n" in html and "let lon = -116.4\n" in html
-    assert "let is_ha = true\n" in html
+    assert "const LAT = 48.1\n" in html and "const LON = -116.4\n" in html
+    assert "document.documentElement.dataset.theme = false ?" in html and "if (true) document.documentElement" in html
 
 
 # --- in a browser ---------------------------------------------------------------------------------------
@@ -107,5 +107,5 @@ def test_a_crafted_graph_url_runs_nothing_and_a_normal_one_still_draws():
         assert resp.status == 400 and pg.evaluate("window.__pwned") is None
         assert "can't be shown" in pg.inner_text("body")
         pg.goto(f"{origin}/graph/?lat=48.1&lon=-116.4&fixture=1&models=" + quote('{"observation": ["temperature", "wind-speed"]}'))
-        pg.wait_for_function("document.querySelectorAll('.scatterlayer .trace').length === 2", timeout=30000)
+        pg.wait_for_function("document.querySelectorAll('#graph svg path[stroke-width=\"2\"]').length === 2", timeout=30000)
         b.close()

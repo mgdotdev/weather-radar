@@ -46,6 +46,12 @@ HA_PREVIEW_HTML = os.path.join(HERE, "ha_preview.html")
 GRAPH_PREVIEW_HTML = os.path.join(HERE, "graph_preview.html")
 # Shared by both preview pages (frame sizing, outputs, follow sync, paste-a-URL).
 PREVIEW_CORE_JS = os.path.join(HERE, "preview_core.js")
+CHART_JS = os.path.join(HERE, "chart.js")          # the charts the location and graph pages share (inlined)
+
+
+def chart_js():
+    with open(CHART_JS, encoding="utf-8") as f:
+        return f.read()
 PREVIEW_CORE_CSS = os.path.join(HERE, "preview_core.css")
 PREVIEW_MAIN_HTML = os.path.join(HERE, "preview_main.html")
 ADMIN_HTML = os.path.join(HERE, "admin.html")
@@ -63,15 +69,6 @@ def script_json(value):
     a request supplies (a place name, a model key) must go into a page this way, never raw."""
     return (json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
             .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
-
-DARK_MODE = """
-  <style type="text/css">
-  .plot-container {
-    filter: invert(75%) hue-rotate(180deg);
-  }
-  </style>
-"""
-
 
 # ---------------------------------------------------------------------------
 # Model registry
@@ -581,9 +578,9 @@ def graph(models: str, lat: float, lon: float, dark_mode: bool = True, dt: int =
         "starting_longitude": lon,
         "starting_latitude": lat,
         "weather_models": script_json(checked),
-        "dt": dt,
-        "dark_mode": DARK_MODE if dark_mode else "",
-        "is_ha": "true" if ha else "false"
+        "dark": "true" if dark_mode else "false",
+        "is_ha": "true" if ha else "false",
+        "chart_js": chart_js(),
     })
     return html
 
@@ -633,6 +630,8 @@ def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null"):
         "time_zone": tz_js,
         "theme": theme_js,
         "embedded": embedded_js,
+        "preloaded": embedded_js != "null",       # (the forecast is in the page: no "Gathering ..." while it draws)
+        "chart_js": chart_js(),
     })
 
 

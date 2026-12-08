@@ -91,10 +91,10 @@ class TestEndpointCache:
 class TestTargets:
     def test_map_url_warms_each_pin_for_the_maps_layer_only(self, ps):
         t = ps.targets_for_url(MAP_URL)
-        assert len(t) == 6 * 2                                   # 6 pins x (graph, forecast) steps
-        assert {(k, a) for k, a, *_ in t} == {("accumulation", "snowfall-amount")}
-        assert {d for *_, d in t} == {450, 3600}
-        assert (("accumulation", "snowfall-amount", 47.77877, -116.70459, 450) in t)
+        assert len(t) == 6 * 2                                   # 6 pins x (the graph's minutes, the forecast's hours)
+        assert {a for _k, a, *_ in t} == {"snowfall-amount"}
+        assert {(k, d) for k, _a, _la, _lo, d in t} == {("accumulation:minutes", 60), ("accumulation", 3600)}
+        assert ("accumulation:minutes", "snowfall-amount", 47.77877, -116.70459, 60) in t
 
     def test_map_center_is_not_a_target(self, ps):
         assert not [x for x in ps.targets_for_url(MAP_URL)
@@ -109,19 +109,19 @@ class TestTargets:
 
     def test_aqi_map_pins_are_targets_for_the_pollutant(self, ps):
         t = ps.targets_for_url("/map/models/air-quality-pm25/?lat=1&lon=2&pins=1,2,A")
-        assert sorted(t) == [("aqi", "pm25", 1.0, 2.0, 450), ("aqi", "pm25", 1.0, 2.0, 3600)]
+        assert sorted(t) == [("aqi", "pm25", 1.0, 2.0, 3600), ("aqi:minutes", "pm25", 1.0, 2.0, 60)]
 
     def test_graph_url_warms_exactly_what_it_names(self, ps):
         models = quote('{"observation":["temperature","dewpoint"],"accumulation":["snowfall-amount"]}')
         t = ps.targets_for_url(f"/graph/?models={models}&lat=47.7&lon=-116.7&dt=900")
-        assert sorted((k, a, d) for k, a, _la, _lo, d in t) == [
-            ("accumulation", "snowfall-amount", 900),
-            ("observation", "dewpoint", 900), ("observation", "temperature", 900)]
+        assert sorted((k, a, d) for k, a, _la, _lo, d in t) == [             # (its minute series; dt= is ignored)
+            ("accumulation:minutes", "snowfall-amount", 60),
+            ("observation:minutes", "dewpoint", 60), ("observation:minutes", "temperature", 60)]
         assert all((la, lo) == (47.7, -116.7) for _k, _a, la, lo, _d in t)
 
-    def test_graph_url_default_dt_matches_the_graph_route(self, ps):
+    def test_a_graph_url_warms_the_minute_series_the_page_reads(self, ps):
         t = ps.targets_for_url('/graph/?models=' + quote('{"observation":["temperature"]}') + "&lat=1&lon=2")
-        assert [d for *_, d in t] == [450]
+        assert t == [("observation:minutes", "temperature", 1.0, 2.0, 60)]
 
     def test_bad_graph_urls_yield_nothing(self, ps):
         assert ps.targets_for_url("/graph/?models=notjson&lat=1&lon=2") == []
@@ -316,31 +316,3 @@ class TestAqiGraphEndpoint:
     def test_warm_builds_an_aqi_series(self, ps, monkeypatch):
         assert ps.warm("aqi", "pm25", LAT, LON, 450) == "built"
 
-
-class TestGraphDtFromTheMap:
-    """The map's `graph.dt` is the step the pin graph buttons open at, so that is the one to pre-warm."""
-
-    BASE = ("http://x/map/models/temperature/?lat=48.1&lon=-116.2&width=80&height=60"
-            "&pins=47.7%2C-116.7%2CHome%3B48.6%2C-116.6%2CBeehive")
-
-    def _steps(self, extra=""):
-        import weather_radar.server.pointseries as ps
-        return sorted({t[4] for t in ps.targets_for_url(self.BASE + extra)})
-
-    def test_by_default_the_graph_page_default_and_the_forecast_hour(self):
-        assert self._steps() == [450, 3600]
-
-    def test_graph_dt_replaces_the_graph_step_and_leaves_the_forecast_alone(self):
-        assert self._steps("&graph.dt=900") == [900, 3600]
-
-    def test_every_pin_gets_both_steps(self):
-        import weather_radar.server.pointseries as ps
-        t = ps.targets_for_url(self.BASE + "&graph.dt=900")
-        assert sorted((round(x[2], 1), x[4]) for x in t) == [(47.7, 900), (47.7, 3600), (48.6, 900), (48.6, 3600)]
-
-    @pytest.mark.parametrize("bad", ["abc", "0", "-300", "", "nan"])
-    def test_a_useless_graph_dt_falls_back_to_the_default(self, bad):
-        assert self._steps(f"&graph.dt={bad}") == [450, 3600]
-
-    def test_the_maps_own_dt_is_a_different_thing(self):
-        assert self._steps("&dt=900") == [450, 3600]

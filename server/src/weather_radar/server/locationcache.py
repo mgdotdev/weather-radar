@@ -137,7 +137,7 @@ def _data_sig():
 def _template_mtime():
     from weather_radar.server import app
     try:
-        return os.path.getmtime(app.LOCATION_HTML)
+        return max(os.path.getmtime(app.LOCATION_HTML), os.path.getmtime(app.CHART_JS))
     except OSError:
         return 0.0
 
