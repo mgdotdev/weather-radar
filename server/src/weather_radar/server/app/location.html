@@ -86,7 +86,6 @@
            box-shadow: 0 2px 10px rgba(0,0,0,.2); padding: 6px 9px; font-size: 12px; line-height: 1.4; white-space: nowrap; display: none; }
     .tip b { display: block; margin-bottom: 1px; }
     .tip .sub { color: var(--muted); }
-    .chart .legend .hint { margin-left: auto; font-style: italic; }
     .axis text { fill: var(--muted); font-size: 11px; }
 
     .days { display: grid; grid-template-columns: minmax(0, 1fr); overflow: hidden; }   /* (minmax: a wide hour strip must scroll, not widen the rows) */
@@ -109,7 +108,6 @@
     @media (prefers-reduced-motion: reduce) { .days .hours, .days .hours.open, .days .hours > .inner, .days .day .dn::before { transition: none; } }
     .days .hours .strip { padding: 8px 6px; }
     .days .hours .none { padding: 12px 16px; color: var(--muted); font-size: 13px; }
-    h2 .hint { font-size: 12px; font-weight: 400; color: var(--muted); margin-left: 8px; }
     .days .day .dn { font-weight: 700; } .days .day .dd { color: var(--muted); font-size: 12px; }
     .days .day .cd { display: flex; align-items: center; gap: 8px; }
     .days .day .cd span.ic { font-size: 22px; }
@@ -172,7 +170,7 @@
     <main id="content" hidden>
       <section class="card hero" id="hero" aria-label="Current conditions"></section>
       <section aria-labelledby="hNotable"><h2 id="hNotable">Worth knowing</h2><div id="notable" class="notable"></div></section>
-      <section aria-labelledby="hDays"><h2 id="hDays">Day by day<span class="hint">Select a day for its hours</span></h2><div class="card days" id="daily"></div></section>
+      <section aria-labelledby="hDays"><h2 id="hDays">Day by day</h2><div class="card days" id="daily"></div></section>
       <section aria-labelledby="hHours">
         <h2 id="hHours">Temperature and wind</h2>
         <div class="card chart" id="chartTemp" style="margin-top:0"></div>
@@ -253,6 +251,7 @@
       const mk = (o) => new Intl.DateTimeFormat("en-US", { timeZone: TZ, ...o });
       fmt.hour = mk({ hour: "numeric" }); fmt.dow = mk({ weekday: "short" }); fmt.dowHour = mk({ weekday: "short", hour: "numeric" });
       fmt.date = mk({ month: "short", day: "numeric" }); fmt.clock = mk({ hour: "numeric", minute: "2-digit" });
+      fmt.h23 = mk({ hour: "numeric", hourCycle: "h23" });
       fmt.dowClock = mk({ weekday: "short", hour: "numeric", minute: "2-digit" });
       fmt.full = mk({ weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
     }
@@ -447,30 +446,48 @@
       ["path", { d: "M0,-5.5 L3.8,4.5 L0,2.2 L-3.8,4.5 Z", fill: "var(--wind)", "stroke-linejoin": "round" }],
     ];
     // spec: { title, unit, lines: [{ key, label, color, dash }], arrows: true | falsy (wind arrows in a band over the plot), bars: [{ key, label, color }] (stacked in order, on one scale), tip(hour) -> [lines], range({a, b, hours}) -> [lines] for a dragged stretch, summary }
-    function drawChart(host, hours, days, spec) {
+    const ZOOM = {};                                     // chart id -> {a, b}: the stretch it is zoomed to (kept across redraws)
+    const MIN_ZOOM = 3 * 3600;                           // the closest a chart zooms in: three hours
+    function drawChart(host, allHours, days, spec) {
       host.replaceChildren();
-      const lines = spec.lines.filter((l) => hours.some((x) => x[l.key] !== null));
-      if (!hours.length || !lines.length) { host.hidden = true; return; }
+      const lines = spec.lines.filter((l) => allHours.some((x) => x[l.key] !== null));
+      if (!allHours.length || !lines.length) { host.hidden = true; return; }
       host.hidden = false;
+      const full0 = allHours[0].t, full1 = allHours[allHours.length - 1].t || full0 + 1;
+      let zoom = ZOOM[host.id] || null;                  // a zoom the data no longer holds (a new forecast) is dropped
+      if (zoom && (zoom.b <= full0 || zoom.a >= full1 || allHours.filter((x) => x.t >= zoom.a && x.t <= zoom.b).length < 2)) { zoom = null; delete ZOOM[host.id]; }
+      const t0 = zoom ? zoom.a : full0, t1 = zoom ? zoom.b : full1;
+      const hours = zoom ? allHours.filter((x) => x.t >= t0 && x.t <= t1) : allHours;       // the hours in view
+      const near = allHours.filter((x) => x.t >= t0 - 3600 && x.t <= t1 + 3600);            // (and one either side, for what is drawn off the edge)
       const bars = (spec.bars || []).filter((b) => hours.some((x) => x[b.key] > 0));   // (only the ones with something to show)
+      const redraw = () => drawChart(host, allHours, days, spec);
+      const zoomTo = (a, b, keys) => {                         // at least MIN_ZOOM wide, kept inside the forecast
+        if (b - a < MIN_ZOOM) { const m = (a + b) / 2; a = m - MIN_ZOOM / 2; b = m + MIN_ZOOM / 2; }
+        if (a < full0) { b += full0 - a; a = full0; }
+        if (b > full1) { a -= b - full1; b = full1; }
+        ZOOM[host.id] = { a: Math.max(a, full0), b }; redraw(); if (keys) refocus();
+      };
+      const zoomOut = (keys) => { if (ZOOM[host.id]) { delete ZOOM[host.id]; redraw(); if (keys) refocus(); } };
+      const refocus = () => { const v = host.querySelector("svg"); if (v) v.focus({ preventScroll: true }); };   // (after a zoom made with the keys, they keep working; a pointer zoom must not draw a focus ring)
       const legend = h("div", { class: "legend" }, ...lines.map((l) => h("span", {}, h("i", { style: `background:${l.color}` }), l.label)),
-        ...bars.map((b) => h("span", {}, h("i", { class: "bar", style: `background:${b.color}` }), b.label)),
-        spec.range ? h("span", { class: "hint", text: "Drag across the chart to total a stretch" }) : null,
-        spec.arrows ? h("span", {}, "Arrows point where the wind blows (up is north)") : null);
+        ...bars.map((b) => h("span", {}, h("i", { class: "bar", style: `background:${b.color}` }), b.label)));
+      host.dataset.zoomed = zoom ? "1" : "";
       const tip = h("div", { class: "tip", role: "presentation" });
       const narrow = host.clientWidth < 420;                 // phones: less padding, a shorter plot, no clipping at 320px
-      const W = Math.max(host.clientWidth - (narrow ? 16 : 24), 240), H = narrow ? 180 : 210, L = narrow ? 34 : 40, R = 10, T = spec.arrows ? 26 : 8, B = 26, pw = W - L - R, ph = H - T - B;
+      const W = Math.max(host.clientWidth - (narrow ? 16 : 24), 240), H = narrow ? 180 : 210, L = narrow ? 34 : 40, R = 10, T = spec.arrows ? 26 : 8, B = zoom ? 40 : 26, pw = W - L - R, ph = H - T - B;
       const svg = s("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0", "aria-label": spec.summary(hours) });
-      let lo = Infinity, hi = -Infinity;
-      const t0 = hours[0].t, t1 = hours[hours.length - 1].t || t0 + 1;
-      // What each line is DRAWN from: the fine-step curve when the server sent one (clipped to the chart), else the hourly
-      // points. The readout below still snaps to the hours.
+      const clipId = `clip-${host.id}`;
+      const clip = s("clipPath", { id: clipId });
+      clip.append(s("rect", { x: L - 1, y: T - 2, width: pw + 2, height: ph + 4 }));
+      svg.append(clip);
+      const px = (t) => L + ((t - t0) / ((t1 - t0) || 1)) * pw;
+      // What each line is DRAWN from: the fine-step curve when the server sent one, else the hourly points (a little
+      // beyond the view, clipped at its edge). The readout below still snaps to the hours.
       const trace = {};
       for (const l of lines) {
         const c = spec.curves && spec.curves[l.key];
-        trace[l.key] = c && c.length > 1 ? c.filter((p) => p[0] >= t0 && p[0] <= t1).map((p) => ({ t: p[0], v: p[1] }))
-                                         : hours.filter((x) => x[l.key] !== null).map((x) => ({ t: x.t, v: x[l.key] }));
-        for (const p of trace[l.key]) { lo = Math.min(lo, p.v); hi = Math.max(hi, p.v); }
+        trace[l.key] = c && c.length > 1 ? c.filter((p) => p[0] >= t0 - 3600 && p[0] <= t1 + 3600).map((p) => ({ t: p[0], v: p[1] }))
+                                         : near.filter((x) => x[l.key] !== null).map((x) => ({ t: x.t, v: x[l.key] }));
       }
       // a line's height at a time, read off its drawn curve (so the readout dot sits ON the line)
       const onLine = (l, t) => {
@@ -479,23 +496,40 @@
         const p = a[i], q = a[Math.min(i + 1, a.length - 1)];
         return q.t > p.t && t > p.t ? p.v + (q.v - p.v) * Math.min(1, (t - p.t) / (q.t - p.t)) : p.v;
       };
+      let lo = Infinity, hi = -Infinity;                    // the value range of what is IN VIEW (so a zoom rescales the axis too)
+      for (const l of lines) {
+        const vs = trace[l.key].filter((p) => p.t >= t0 && p.t <= t1).map((p) => p.v);
+        for (const t of [t0, t1]) { const e = onLine(l, t); if (e !== null) vs.push(e); }
+        for (const v of vs) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+      }
       if (spec.zero) lo = Math.min(lo, 0);
       const step = niceStep((hi - lo) || 1, 4);
       lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
-      const X = (t) => L + ((t - t0) / ((t1 - t0) || 1)) * pw, Y = (v) => T + ph - ((v - lo) / ((hi - lo) || 1)) * ph;
+      const X = px, Y = (v) => T + ph - ((v - lo) / ((hi - lo) || 1)) * ph;
       const axis = s("g", { class: "axis" });
       for (let v = lo; v <= hi + step / 2; v += step) {
         axis.append(s("line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: "currentColor", "stroke-opacity": 0.12 }));
         axis.append(s("text", { x: L - 6, y: Y(v) + 4, "text-anchor": "end" }, `${Math.round(v * 100) / 100}`));
       }
+      if (zoom) {                                            // zoomed in, the days are too wide to say where you are: label the hours
+        const perHour = pw * 3600 / ((t1 - t0) || 1);
+        const every = [1, 2, 3, 4, 6, 12, 24].find((n) => n * perHour >= 46) || 24;
+        for (let t = Math.ceil(t0 / 3600) * 3600; t <= t1; t += 3600) {
+          const hr = Number(fmt.h23.format(new Date(t * 1000)));
+          if (hr % every) continue;
+          axis.append(s("line", { x1: X(t), x2: X(t), y1: T, y2: T + ph + 4, stroke: "currentColor", "stroke-opacity": 0.08 }));
+          axis.append(s("text", { x: X(t), y: T + ph + 17, "text-anchor": "middle" }, at(fmt.hour, t)));
+        }
+      }
       for (const dd of days) {                               // day boundaries and labels
         if (dd.start > t0 && dd.start < t1) axis.append(s("line", { x1: X(dd.start), x2: X(dd.start), y1: T, y2: T + ph, stroke: "currentColor", "stroke-opacity": 0.25, "stroke-dasharray": "2 3" }));
         const a = Math.max(dd.start, t0), b = Math.min(dd.end, t1);
-        if (X(b) - X(a) > 34) axis.append(s("text", { x: (X(a) + X(b)) / 2, y: H - 8, "text-anchor": "middle" }, at(fmt.dow, dd.start + 12 * 3600)));
+        if (b > a && X(b) - X(a) > 34) axis.append(s("text", { x: (X(a) + X(b)) / 2, y: H - 8, "text-anchor": "middle" }, at(fmt.dow, dd.start + 12 * 3600)));
       }
       svg.append(axis);
+      const perHourPx = pw * 3600 / ((t1 - t0) || 1);
       if (spec.arrows) {                                     // the way the wind BLOWS (up is north): the opposite of the bearing it comes from
-        const every = Math.max(1, Math.ceil(23 / (pw / Math.max(1, hours.length - 1))));
+        const every = Math.max(1, Math.ceil(23 / perHourPx));
         const top = Math.max(1, ...hours.map((x) => x.wind || 0));
         hours.forEach((x, i) => {
           if (i % every || x.from === null || x.from === undefined || x.wind === null) return;
@@ -507,26 +541,29 @@
       }
       if (bars.length) {                                     // stacked: each hour's bars sit on top of one another, on one scale
         const total = (x) => bars.reduce((n, b) => n + (x[b.key] > 0.004 ? x[b.key] : 0), 0);
-        const peak = Math.max(0.1, ...hours.map(total)), bw = Math.max(1, pw / hours.length - 0.5);
-        for (const x of hours) {
+        const peak = Math.max(0.1, ...hours.map(total)), bw = Math.max(1, perHourPx - 0.5);
+        const barsG = s("g", { "clip-path": `url(#${clipId})` });
+        for (const x of near) {
           let base = T + ph;
           for (const b of bars) {
             if (!(x[b.key] > 0.004)) continue;
             const bh = (x[b.key] / peak) * ph * 0.35;
-            svg.append(s("rect", { x: X(x.t) - bw / 2, y: base - bh, width: bw, height: bh, fill: b.color, opacity: 0.75 }));
+            barsG.append(s("rect", { x: X(x.t) - bw / 2, y: base - bh, width: bw, height: bh, fill: b.color, opacity: 0.75 }));
             base -= bh;
           }
         }
+        svg.append(barsG);
       }
       for (const l of lines) {
         let d = "";
         trace[l.key].forEach((p, i) => { d += `${i ? "L" : "M"}${X(p.t).toFixed(1)},${Y(p.v).toFixed(1)}`; });
-        svg.append(s("path", { d, fill: "none", stroke: l.color, "stroke-width": 2, "stroke-linejoin": "round", ...(l.dash ? { "stroke-dasharray": l.dash } : {}) }));
+        svg.append(s("path", { d, fill: "none", stroke: l.color, "stroke-width": 2, "stroke-linejoin": "round", "clip-path": `url(#${clipId})`, ...(l.dash ? { "stroke-dasharray": l.dash } : {}) }));
       }
       const guide = s("line", { y1: T, y2: T + ph, stroke: "currentColor", "stroke-opacity": 0.5, visibility: "hidden" });
       svg.append(guide);
       const dots = lines.map((l) => { const c = s("circle", { r: 4, fill: l.color, stroke: "#fff", "stroke-width": 1.5, visibility: "hidden" }); svg.append(c); return c; });
       let cur = -1;
+      const nearest = (t) => { let best = 0; hours.forEach((x, i) => { if (Math.abs(x.t - t) < Math.abs(hours[best].t - t)) best = i; }); return best; };
       function show(i) {
         i = Math.max(0, Math.min(hours.length - 1, i)); cur = i;
         const x = hours[i];
@@ -537,11 +574,12 @@
         const left = X(x.t) + 12, w = tip.offsetWidth;
         tip.style.left = `${left + w > W ? Math.max(0, X(x.t) - w - 6) : left}px`; tip.style.top = `${T + 28}px`;
       }
-      // Dragging (or Shift+arrows) selects a stretch: it is shaded and summarised in the box. It stays until the next
-      // click, Escape, or leaving the chart with the keyboard.
+      // Dragging (or Shift+arrows) selects a stretch: it is shaded and summarised in the box. It stays until a tap
+      // outside it, Escape, or leaving the chart with the keyboard. Double-tapping the stretch (or Enter) zooms to it;
+      // double-tapping anywhere else zooms back out.
       const selBox = s("rect", { y: T, height: ph, fill: "currentColor", "fill-opacity": 0.1, stroke: "currentColor", "stroke-opacity": 0.35, visibility: "hidden", "pointer-events": "none" });
       svg.append(selBox);
-      let sel = null, drag = null, anchor = -1;
+      let sel = null, drag = null, anchor = -1, lastTap = null;
       const hide = () => { if (sel) return; guide.setAttribute("visibility", "hidden"); dots.forEach((d2) => d2.setAttribute("visibility", "hidden")); tip.style.display = "none"; cur = -1; };
       const clearSel = () => { sel = null; anchor = -1; selBox.setAttribute("visibility", "hidden"); hide(); };
       function setSel(a, b) {
@@ -551,7 +589,7 @@
         guide.setAttribute("visibility", "hidden"); dots.forEach((d2) => d2.setAttribute("visibility", "hidden"));
         selBox.setAttribute("x", X(a)); selBox.setAttribute("width", Math.max(1, X(b) - X(a))); selBox.setAttribute("visibility", "visible");
         let inside = hours.filter((x) => x.t >= a - 1e-6 && x.t <= b + 1e-6);
-        if (!inside.length) inside = [hours[Math.max(0, Math.min(hours.length - 1, Math.round(((a + b) / 2 - t0) / ((t1 - t0) || 1) * (hours.length - 1))))]];
+        if (!inside.length) inside = [hours[nearest((a + b) / 2)]];
         const head = b - a < 1800 ? at(fmt.dowClock, a) : `${at(fmt.dowClock, a)} – ${at(fmt.dowClock, b)}`;
         tip.replaceChildren(h("b", { text: head }), h("div", { class: "sub", text: `${lasting(Math.max(b - a, 3600))}, ${inside.length} hourly reading${inside.length === 1 ? "" : "s"}` }),
           ...spec.range({ a, b, hours: inside }).filter(Boolean).map((t) => h("div", { text: t })));
@@ -559,24 +597,35 @@
         const w = tip.offsetWidth, right = X(b) + 8;
         tip.style.left = `${right + w > W ? Math.max(0, X(a) - w - 8) : right}px`; tip.style.top = `${T + 28}px`;
       }
-      const timeAt = (ev) => { const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * (W / (r.width || W)); return t0 + Math.min(1, Math.max(0, (px - L) / pw)) * (t1 - t0); };
-      const pick = (ev) => { const r = svg.getBoundingClientRect(); show(Math.round(((ev.clientX - r.left) / (r.width / W) - L) / pw * (hours.length - 1))); };
+      const timeAt = (ev) => { const r = svg.getBoundingClientRect(), x = (ev.clientX - r.left) * (W / (r.width || W)); return t0 + Math.min(1, Math.max(0, (x - L) / pw)) * (t1 - t0); };
+      const pick = (ev) => show(nearest(timeAt(ev)));
       // (a drag must not select the page's text or start the browser's own drag; focus is still given, for the keys)
       svg.addEventListener("mousedown", (ev) => { ev.preventDefault(); svg.focus({ preventScroll: true }); });
       svg.addEventListener("dragstart", (ev) => ev.preventDefault());
       svg.addEventListener("pointerdown", (ev) => {
-        clearSel();
         drag = { x: ev.clientX, t: timeAt(ev), on: false };
         try { svg.setPointerCapture(ev.pointerId); } catch (_) {}
-        pick(ev);
+        if (!sel) pick(ev);
       });
       svg.addEventListener("pointermove", (ev) => {
         if (!drag) { if (!sel) pick(ev); return; }
         if (!drag.on && Math.abs(ev.clientX - drag.x) >= 6 && spec.range) drag.on = true;
-        if (drag.on) setSel(drag.t, timeAt(ev)); else pick(ev);
+        if (drag.on) setSel(drag.t, timeAt(ev)); else if (!sel) pick(ev);
       });
-      const endDrag = () => { drag = null; };
-      svg.addEventListener("pointerup", endDrag); svg.addEventListener("pointercancel", endDrag);
+      svg.addEventListener("pointerup", (ev) => {
+        const was = drag; drag = null;
+        if (!was || was.on) { lastTap = null; return; }            // (a drag, not a tap)
+        const double = lastTap && ev.timeStamp - lastTap.at < 350 && Math.abs(ev.clientX - lastTap.x) < 24;
+        const inSel = sel && was.t >= sel.a && was.t <= sel.b;
+        if (double) {
+          lastTap = null;
+          if (inSel) zoomTo(sel.a, sel.b); else zoomOut();
+          return;
+        }
+        lastTap = { at: ev.timeStamp, x: ev.clientX };
+        if (sel && !inSel) clearSel();                             // a tap outside the stretch lets go of it
+      });
+      svg.addEventListener("pointercancel", () => { drag = null; });
       svg.addEventListener("pointerleave", () => { if (!drag) hide(); });
       svg.addEventListener("keydown", (ev) => {
         const dir = ev.key === "ArrowRight" ? 1 : ev.key === "ArrowLeft" ? -1 : 0;
@@ -585,7 +634,8 @@
           cur = Math.max(0, Math.min(hours.length - 1, (cur < 0 ? anchor : cur) + dir));
           setSel(hours[anchor].t, hours[cur].t); ev.preventDefault();
         } else if (dir) { const next = cur < 0 ? 0 : cur + dir; clearSel(); show(next); ev.preventDefault(); }
-        else if (ev.key === "Escape") clearSel();
+        else if (ev.key === "Enter" && sel) { zoomTo(sel.a, sel.b, true); ev.preventDefault(); }
+        else if (ev.key === "Escape") { if (sel || cur >= 0) clearSel(); else zoomOut(true); }      // first the stretch or readout, then the zoom
       });
       svg.addEventListener("blur", clearSel);
       host.append(h("h3", { text: spec.title }), legend, svg, tip);

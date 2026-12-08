@@ -279,6 +279,67 @@ def test_the_wind_chart_has_arrows_pointing_where_the_wind_blows(open_page):
     assert o.pg.locator("#chartTemp svg g.arrow").count() == 0 and o.errors == []
 
 
+def _drag(pg, host, a, b):
+    svg = pg.locator(f"#{host} svg")
+    svg.scroll_into_view_if_needed()
+    box = svg.bounding_box()
+    y = box["y"] + box["height"] / 2
+    pg.mouse.move(box["x"] + box["width"] * a, y); pg.mouse.down()
+    pg.mouse.move(box["x"] + box["width"] * b, y, steps=6); pg.mouse.up()
+    return box, y
+
+
+def _axis_labels(pg, host):
+    return pg.eval_on_selector_all(f"#{host} svg g.axis text", "els => els.map(e => e.textContent)")
+
+
+def test_double_tapping_a_stretch_zooms_in_and_double_tapping_elsewhere_zooms_out(open_page):
+    o = open_page()
+    pg = o.pg
+    before = _axis_labels(pg, "chartTemp")
+    box, y = _drag(pg, "chartTemp", 0.3, 0.45)
+    pg.wait_for_function("getComputedStyle(document.querySelector('#chartTemp .tip')).display === 'block'")
+    pg.mouse.dblclick(box["x"] + box["width"] * 0.375, y)                    # inside the stretch: zoom to it
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
+    zoomed = _axis_labels(pg, "chartTemp")
+    assert any(("AM" in t or "PM" in t) for t in zoomed) and not any(("AM" in t or "PM" in t) for t in before)    # hours now labelled
+    assert pg.evaluate("getComputedStyle(document.querySelector('#chartTemp .tip')).display") == "none"           # the stretch is spent
+    assert pg.evaluate("document.querySelector('#chartWind').dataset.zoomed") == ""                                 # each chart zooms on its own
+    pg.mouse.dblclick(box["x"] + box["width"] * 0.5, y)                      # no stretch: all the way back out
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === ''")
+    assert _axis_labels(pg, "chartTemp") == before and o.errors == []
+
+
+def test_double_tapping_outside_the_stretch_zooms_out_and_a_tap_outside_lets_go_of_it(open_page):
+    o = open_page()
+    pg = o.pg
+    box, y = _drag(pg, "chartTemp", 0.3, 0.45)
+    pg.mouse.dblclick(box["x"] + box["width"] * 0.375, y)
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
+    box, y = _drag(pg, "chartTemp", 0.2, 0.6)                                # a new stretch while zoomed in
+    pg.mouse.dblclick(box["x"] + box["width"] * 0.9, y)                      # outside it
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === ''")
+    box, y = _drag(pg, "chartTemp", 0.3, 0.45)
+    pg.mouse.click(box["x"] + box["width"] * 0.8, y)                         # one tap outside: the stretch goes
+    assert pg.evaluate("document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('visibility')") == "hidden"
+    assert o.errors == []
+
+
+def test_enter_zooms_to_the_stretch_and_escape_zooms_out(open_page):
+    o = open_page()
+    pg = o.pg
+    svg = pg.locator("#chartTemp svg")
+    svg.focus()
+    pg.keyboard.press("ArrowRight")
+    for _ in range(8):
+        pg.keyboard.press("Shift+ArrowRight")
+    pg.keyboard.press("Enter")
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
+    pg.keyboard.press("Escape")
+    pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === ''")
+    assert o.errors == []
+
+
 def test_shift_arrows_select_a_stretch_from_the_keyboard(open_page):
     o = open_page()
     pg = o.pg
