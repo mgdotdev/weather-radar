@@ -196,7 +196,7 @@ def build(series, lat, lon, now, tz=None):
     base = S.get("temperature") or next((S[k] for k in wanted if k in S), None)
     if base is None:
         return {"available": False, "meta": meta, "window": None, "now": None, "air": None, "hourly": [],
-                "daily": [], "notable": [], "curves": {}}
+                "daily": [], "notable": [], "curves": {}, "accum": {}}
 
     first = int(math.ceil(base.start / HOUR)) * HOUR
     last = int(math.floor(base.end / HOUR)) * HOUR
@@ -256,6 +256,28 @@ def build(series, lat, lon, now, tz=None):
     out["daily"] = _daily(recs, S, lat, lon, now, zone)
     out["notable"] = _notable(upcoming, out["daily"], zone)
     out["curves"] = _curves(S, upcoming[0]["t"] if upcoming else first, last)
+    out["accum"] = _accum(S, upcoming[0]["t"] if upcoming else first, last)
+    return out
+
+
+def _accum(S, start, end):
+    """{"precip": [[t, v], ...], "snow": [...]}: the running totals (inches) at each hour from `start`, zero at
+    `start`: the sum of the hourly increases of the cumulative series (the same amounts the hourly records hold). The page totals any stretch a viewer drags across as
+    the difference of two points on these (interpolated), so a total over part of an hour is right and
+    agrees with the hourly bars. Never decreasing. An attribute with no series is left out."""
+    out = {}
+    for key, attr in (("precip", "quantitative-precipitation"), ("snow", "snowfall-amount")):
+        s = S.get(attr)
+        if not s:
+            continue
+        clip = lambda t: min(max(t, s.start), s.end)
+        run, prev, pts = 0.0, s.at(clip(start)), []
+        for t in range(int(start), int(end) + 1, HOUR):
+            now_v = s.at(clip(t))
+            run += max(0.0, now_v - prev)           # hour by hour, as the hourly records do: a reset of the source total
+            prev = now_v                           # (a new accumulation period) adds nothing instead of stalling the sum
+            pts.append([t, round(run, 3)])
+        out[key] = pts
     return out
 
 

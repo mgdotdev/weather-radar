@@ -74,7 +74,7 @@ def test_the_endpoint_returns_the_outlook_and_names_what_is_missing(client, monk
     body = r.json()
     assert body["available"] is True and body["meta"]["tz"] == "America/Los_Angeles"
     assert body["now"]["temp"] == 50.0 and "wind-speed" in body["meta"]["missing"] and "temperature" not in body["meta"]["missing"]
-    assert set(body) == {"available", "meta", "window", "now", "air", "hourly", "daily", "notable", "curves"}
+    assert set(body) == {"available", "meta", "window", "now", "air", "hourly", "daily", "notable", "curves", "accum"}
 
 
 def test_the_endpoint_with_no_data_is_an_empty_outlook_not_an_error(monkeypatch):
@@ -240,6 +240,79 @@ def test_a_chart_reads_out_the_hour_under_the_pointer_and_under_the_arrow_keys(o
     pg.keyboard.press("Escape")
     assert pg.evaluate("getComputedStyle(document.querySelector('#chartTemp .tip')).display") == "none"
     assert "arrow keys" in svg.get_attribute("aria-label") and o.errors == []
+
+
+def test_dragging_across_a_chart_totals_the_stretch_and_keeps_it_until_cleared(open_page):
+    o = open_page()
+    pg = o.pg
+    svg = pg.locator("#chartTemp svg")
+    svg.scroll_into_view_if_needed()
+    box = svg.bounding_box()
+    y = box["y"] + box["height"] / 2
+    pg.mouse.move(box["x"] + box["width"] * 0.2, y); pg.mouse.down()
+    pg.mouse.move(box["x"] + box["width"] * 0.5, y, steps=6); pg.mouse.up()
+    pg.wait_for_function("getComputedStyle(document.querySelector('#chartTemp .tip')).display === 'block'")
+    tip = pg.inner_text("#chartTemp .tip")
+    assert " – " in tip and "Temperature" in tip and "average" in tip and ("Precipitation" in tip or "No measurable precipitation" in tip)
+    assert pg.evaluate("window.getSelection().toString()") == ""          # the drag selected no text
+    assert pg.evaluate("getComputedStyle(document.querySelector('#chartTemp svg')).userSelect") == "none"
+    assert pg.locator("#chartTemp svg rect[fill-opacity='0.1']").evaluate("e => e.getAttribute('visibility')") == "visible"
+    pg.mouse.move(box["x"] + box["width"] * 0.8, y)                    # moving on does not replace it
+    assert pg.inner_text("#chartTemp .tip") == tip
+    pg.keyboard.press("Escape")
+    assert pg.evaluate("getComputedStyle(document.querySelector('#chartTemp .tip')).display") == "none"
+    wind = pg.locator("#chartWind svg").bounding_box()
+    pg.locator("#chartWind svg").scroll_into_view_if_needed(); wind = pg.locator("#chartWind svg").bounding_box()
+    pg.mouse.move(wind["x"] + wind["width"] * 0.2, wind["y"] + wind["height"] / 2); pg.mouse.down()
+    pg.mouse.move(wind["x"] + wind["width"] * 0.6, wind["y"] + wind["height"] / 2, steps=6); pg.mouse.up()
+    assert "Wind average" in pg.inner_text("#chartWind .tip")
+    assert o.errors == []
+
+
+def test_the_wind_chart_has_arrows_pointing_where_the_wind_blows(open_page):
+    o = open_page()
+    data = _outlook_for(o)
+    arrows = o.pg.eval_on_selector_all("#chartWind svg path.arrow", "els => els.map(e => ({b: +e.dataset.bearing, t: e.getAttribute('transform')}))")
+    assert len(arrows) >= 5
+    allowed = {round((h["from"] + 180) % 360) % 360 for h in data["hourly"] if h["from"] is not None}
+    assert all(a["b"] % 360 in allowed and f"rotate({a['b']})" in a["t"] for a in arrows)      # blowing TOWARD = coming-from + 180
+    assert o.pg.locator("#chartTemp svg path.arrow").count() == 0 and o.errors == []
+
+
+def test_shift_arrows_select_a_stretch_from_the_keyboard(open_page):
+    o = open_page()
+    pg = o.pg
+    svg = pg.locator("#chartTemp svg")
+    svg.focus()
+    pg.keyboard.press("ArrowRight")
+    for _ in range(5):
+        pg.keyboard.press("Shift+ArrowRight")
+    pg.wait_for_function("document.querySelector('#chartTemp .tip').textContent.includes('hourly readings')")
+    assert o.errors == []
+
+
+def test_the_outlook_totals_precipitation_from_the_cumulative_series():
+    from weather_radar.lib import outlook
+    t0 = 1_800_000_000 - 1_800_000_000 % 3600
+    pts = lambda f: [(t0 + i * 3600, f(i)) for i in range(30)]
+    out = outlook.build({"temperature": pts(lambda i: 40.0), "quantitative-precipitation": pts(lambda i: 5.0 + 0.1 * i),
+                         "snowfall-amount": pts(lambda i: 0.0 if i < 10 else (i - 10) * 0.5)}, LAT, LON, t0 + 2 * 3600 + 600, "UTC")
+    p, sn = out["accum"]["precip"], out["accum"]["snow"]
+    assert p[0] == [t0 + 2 * 3600, 0.0] and p[-1][0] == t0 + 29 * 3600
+    assert abs(p[-1][1] - 2.7) < 1e-9                                     # 27 hours at 0.1 in (the offset of the cumulative total is gone)
+    assert sn[0][1] == 0.0 and abs(sn[-1][1] - 9.5) < 1e-9
+    assert all(b[1] >= a[1] for a, b in zip(p, p[1:]))
+    assert outlook.build({"temperature": pts(lambda i: 40.0)}, LAT, LON, t0 + 3600, "UTC")["accum"] == {}
+
+
+def test_a_reset_in_the_source_total_does_not_stall_the_running_totals():
+    from weather_radar.lib import outlook
+    t0 = 1_800_000_000 - 1_800_000_000 % 3600
+    total = lambda i: 0.1 * i if i < 10 else 0.1 * (i - 10)              # the source total starts over at hour 10
+    out = outlook.build({"temperature": [(t0 + i * 3600, 30.0) for i in range(20)],
+                         "snowfall-amount": [(t0 + i * 3600, total(i)) for i in range(20)]}, LAT, LON, t0 + 600, "UTC")
+    snow = out["accum"]["snow"]
+    assert abs(snow[9][1] - 0.9) < 1e-9 and abs(snow[-1][1] - 1.8) < 1e-9 and abs(snow[10][1] - 0.9) < 1e-9
 
 
 def test_the_page_asks_for_the_viewers_zone_and_the_place(open_page):
