@@ -35,6 +35,9 @@
     #msg { font-size: 13px; margin-top: 10px; min-height: 18px; }
     #msg.ok { color: #2e7d32; }
     #msg.err { color: var(--danger); }
+    #clearMsg { font-size: 13px; margin-top: 10px; min-height: 18px; }
+    #clearMsg.ok { color: #2e7d32; }
+    #clearMsg.err { color: var(--danger); }
     .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
     code { background: #f0f0f0; padding: 1px 4px; border-radius: 3px; font-size: 12px; }
     td.url a { color: var(--accent); text-decoration: none; }
@@ -78,7 +81,7 @@
       </label>
       <div class="hint" id="allModelsHint">
         Builds a bundle for every model in the map legend's dropdown, not only the one in the URL, so
-        switching models there is instant, and keeps each pin's location overview ready too. That is one
+        switching models there is instant. That is one
         bundle per model per area: more build time and disk. Only applies to map URLs.
       </div>
       <div class="hint">
@@ -102,6 +105,22 @@
         <tbody id="rows"></tbody>
       </table>
       <div class="stats" id="stats"></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between; align-items:center;">
+        <div>
+          <strong style="font-size:14px;">Computed caches</strong>
+          <div class="hint" id="clearHint">
+            Clears the cached location pages, point series and map bundles, everything computed from the
+            downloaded forecasts. The watched URLs are rebuilt on the builder's next pass (a minute or so; longer
+            just after a restart); anything else is rebuilt when it's next opened, so it's slower that once.
+            The downloaded forecasts, the watch list and access tokens are kept.
+          </div>
+        </div>
+        <button class="danger" id="clearBtn" aria-describedby="clearHint" style="white-space:nowrap; flex:none; margin-left:16px;">Clear cache</button>
+      </div>
+      <div id="clearMsg" role="status" aria-live="polite"></div>
     </div>
   </div>
 
@@ -412,6 +431,34 @@
         setMsg("Remove failed: " + e.message, "err")
       }
     }
+
+    // --- Clearing the computed caches ---------------------------------------
+    const CACHE_NAMES = { locations: "location page", series: "point series", bundles: "map bundle" }
+    async function clearCache() {
+      const out = $("clearMsg")
+      if (!window.confirm("Clear the cached location pages, point series and map bundles?\n\n"
+                          + "They are rebuilt automatically; pages are slower until they are.")) return
+      $("clearBtn").disabled = true
+      out.textContent = "Clearing…"; out.className = ""
+      try {
+        const resp = await fetch("/api/admin/cache/clear", { method: "POST", headers: headers(), body: "{}" })
+        if (resp.status === 401 || resp.status === 403) {
+          window.location.href = "/login?next=" + encodeURIComponent("/admin/hotcache")
+          return
+        }
+        let data = null
+        try { data = await resp.json() } catch (_) {}
+        if (!resp.ok) throw new Error((data && data.detail) || resp.statusText)
+        const parts = Object.entries(data.removed || {}).map(([k, n]) =>
+          `${n} ${CACHE_NAMES[k] || k}${n === 1 || k === "series" ? "" : "s"}`)
+        out.textContent = `Cleared: ${parts.join(", ")}.`; out.className = "ok"
+      } catch (e) {
+        out.textContent = "Clear failed: " + e.message; out.className = "err"
+      } finally {
+        $("clearBtn").disabled = false
+      }
+    }
+    $("clearBtn").addEventListener("click", clearCache)
 
     $("addBtn").addEventListener("click", add)
     $("refreshBtn").addEventListener("click", refresh)

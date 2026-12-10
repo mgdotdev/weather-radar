@@ -150,6 +150,8 @@ def open_page(browser):
 
         def handle(route):
             u = urlparse(route.request.url)
+            if u.path == "/frame-host":
+                return route.fulfill(body=f'<body style="margin:0"><iframe src="{ORIGIN}/location/?lat={LAT}&lon={LON}&fixture=1&tz=America/Los_Angeles" style="border:0;width:100vw;height:100vh"></iframe>', content_type="text/html")
             if u.path == "/location/":
                 return route.fulfill(body=location_html(route.request.url), content_type="text/html; charset=utf-8")
             if api is not None and u.path == "/api/models/outlook":
@@ -219,6 +221,26 @@ def test_each_notable_item_says_what_when_and_how_much(open_page):
     first = o.pg.locator("#notable .note").first.inner_text()
     assert data["notable"][0]["title"] in first and data["notable"][0]["detail"] in first
     assert re.search(r"(Now|Sun|Mon|Tue|Wed|Thu|Fri|Sat)[^\n]* – ", first)
+
+
+def test_the_chart_readout_gives_snowfall_when_there_is_snow_but_no_rain(open_page):
+    o = open_page()
+    pg = o.pg
+    svg = pg.locator("#chartTemp svg")
+    svg.scroll_into_view_if_needed()
+    tips = []
+    for precip, snow in ((0, 0.31), (0.05, 0.31), (0.2, 0), (0, 0)):
+        pg.evaluate("([p, s]) => { for (const h of LAST.hourly) { h.precip = p; h.snow = s; } renderCharts(LAST); }", [precip, snow])
+        pg.wait_for_selector("#chartTemp svg path")
+        box = svg.bounding_box()
+        pg.mouse.move(5, 5)
+        pg.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        pg.wait_for_function("getComputedStyle(document.querySelector('#chartTemp .tip')).display === 'block'")
+        tips.append(pg.inner_text("#chartTemp .tip"))
+    assert "0.31 in/hr snow" in tips[0] and "No precipitation" not in tips[0] and "/hr," not in tips[0]
+    assert "0.05 in/hr, 0.31 in/hr snow" in tips[1]
+    assert "0.20 in/hr" in tips[2] and "snow" not in tips[2]
+    assert "No precipitation" in tips[3] and o.errors == []
 
 
 def test_a_chart_reads_out_the_hour_under_the_pointer_and_under_the_arrow_keys(open_page):
@@ -331,51 +353,90 @@ def _touch(pg, cdp, kind, x, y):
     cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts})
 
 
-def test_on_touch_sliding_reads_out_the_hours_and_holding_then_sliding_makes_a_span(open_page):
+def _slide(pg, cdp, x0, x1, y, steps=7):
+    _touch(pg, cdp, "touchStart", x0, y)
+    for k in range(1, steps + 1):
+        _touch(pg, cdp, "touchMove", x0 + (x1 - x0) * k / steps, y)
+
+
+def test_on_touch_sliding_reads_out_the_hours_and_release_then_retap_and_slide_makes_a_span(open_page):
     o = open_page()
     pg = o.pg
     cdp = pg.context.new_cdp_session(pg)
     svg = pg.locator("#chartTemp svg")
     svg.scroll_into_view_if_needed()
+    pg.wait_for_selector("#chartTemp svg path")
     box = svg.bounding_box()
     y = box["y"] + box["height"] / 2
+    X = lambda f: box["x"] + box["width"] * f
     tip = lambda: pg.inner_text("#chartTemp .tip")
     sel = "document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('visibility')"
-    # slide at once: a readout follows the finger, no span
-    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.3, y)
-    for k in range(1, 8):
-        _touch(pg, cdp, "touchMove", box["x"] + box["width"] * (0.3 + 0.04 * k), y)
+    left = lambda: pg.evaluate("+document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('x')")
+    # a slide reads out the hours, no span
+    _slide(pg, cdp, X(0.3), X(0.58), y)
     seen = tip()
     _touch(pg, cdp, "touchEnd", 0, 0)
     assert "°F" in seen and " – " not in seen and pg.evaluate(sel) == "hidden"
-    # hold still: nothing changes, however long, and a little jitter doesn't start anything either
-    snap = "document.querySelector('#chartTemp').innerHTML"
-    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.3, y)
-    pg.wait_for_timeout(100)
-    pressed = pg.evaluate(snap)
+    pg.wait_for_timeout(600)                                               # (past the re-tap window)
+    # holding still and sliding is no longer a span: just the readout
+    _touch(pg, cdp, "touchStart", X(0.3), y)
     pg.wait_for_timeout(700)
-    _touch(pg, cdp, "touchMove", box["x"] + box["width"] * 0.3 + 2, y)
-    assert pg.evaluate(snap) == pressed and pg.evaluate(sel) == "hidden"
-    # ... then slide: the span appears, from where the finger went down
     for k in range(1, 8):
-        _touch(pg, cdp, "touchMove", box["x"] + box["width"] * (0.3 + 0.04 * k), y)
-    assert pg.evaluate(sel) == "visible"
-    left = pg.evaluate("+document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('x')")
-    assert abs(left - box["width"] * 0.3) < 4
+        _touch(pg, cdp, "touchMove", X(0.3 + 0.04 * k), y)
     _touch(pg, cdp, "touchEnd", 0, 0)
-    assert " – " in tip() and pg.evaluate(sel) == "visible"
-    # a hold released without moving is nothing: no span, no zoom
-    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.8, y)
-    pg.wait_for_timeout(700)
+    assert pg.evaluate(sel) == "hidden"
+    pg.wait_for_timeout(600)
+    # slide to the start, let go, touch again there at once: the span starts right away, from where it was let go ...
+    _slide(pg, cdp, X(0.2), X(0.3), y)
     _touch(pg, cdp, "touchEnd", 0, 0)
-    pg.wait_for_timeout(400)
-    assert pg.evaluate(sel) == "visible" and pg.evaluate("document.querySelector('#chartTemp').dataset.zoomed") == ""
+    _touch(pg, cdp, "touchStart", X(0.3) + 3, y)
+    assert pg.evaluate(sel) == "visible" and abs(left() - box["width"] * 0.3) < 4
+    # ... and follows the finger as it slides
+    for k in range(1, 8):
+        _touch(pg, cdp, "touchMove", X(0.3 + 0.03 * k), y)
+    assert pg.evaluate(sel) == "visible" and abs(left() - box["width"] * 0.3) < 4
+    _touch(pg, cdp, "touchEnd", 0, 0)
+    assert " – " in tip()
     # one tap inside it zooms; a double tap zooms out
-    _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.44, y); _touch(pg, cdp, "touchEnd", 0, 0)
+    _touch(pg, cdp, "touchStart", X(0.4), y); _touch(pg, cdp, "touchEnd", 0, 0)
     pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === '1'")
     for _ in range(2):
-        _touch(pg, cdp, "touchStart", box["x"] + box["width"] * 0.5, y); _touch(pg, cdp, "touchEnd", 0, 0)
+        _touch(pg, cdp, "touchStart", X(0.5), y); _touch(pg, cdp, "touchEnd", 0, 0)
     pg.wait_for_function("document.querySelector('#chartTemp').dataset.zoomed === ''")
+    assert o.errors == []
+
+
+def test_on_touch_a_retap_too_late_or_too_far_is_not_a_span(open_page):
+    o = open_page()
+    pg = o.pg
+    cdp = pg.context.new_cdp_session(pg)
+    svg = pg.locator("#chartTemp svg")
+    svg.scroll_into_view_if_needed()
+    pg.wait_for_selector("#chartTemp svg path")
+    box = svg.bounding_box()
+    y = box["y"] + box["height"] / 2
+    X = lambda f: box["x"] + box["width"] * f
+    sel = "document.querySelector('#chartTemp svg rect[fill-opacity=\"0.1\"]').getAttribute('visibility')"
+    _slide(pg, cdp, X(0.2), X(0.3), y); _touch(pg, cdp, "touchEnd", 0, 0)
+    pg.wait_for_timeout(600)                                               # too late
+    _slide(pg, cdp, X(0.3), X(0.5), y); _touch(pg, cdp, "touchEnd", 0, 0)
+    assert pg.evaluate(sel) == "hidden"
+    _slide(pg, cdp, X(0.6), X(0.7), y); _touch(pg, cdp, "touchEnd", 0, 0)
+    _slide(pg, cdp, X(0.2), X(0.1), y); _touch(pg, cdp, "touchEnd", 0, 0)   # too far from where it let go
+    assert pg.evaluate(sel) == "hidden"
+    # a quick re-tap after a slide that doesn't move leaves the (short) span it started, and doesn't zoom
+    pg.wait_for_timeout(600)
+    _slide(pg, cdp, X(0.2), X(0.3), y); _touch(pg, cdp, "touchEnd", 0, 0)
+    _touch(pg, cdp, "touchStart", X(0.3) + 20, y); _touch(pg, cdp, "touchEnd", 0, 0)
+    pg.wait_for_timeout(300)
+    assert pg.evaluate(sel) == "visible" and pg.evaluate("document.querySelector('#chartTemp').dataset.zoomed") == ""
+    # while two still TAPS are still the double tap (zoom out), not a span
+    pg.mouse.click(5, 5)
+    _touch(pg, cdp, "touchStart", X(0.8), y); _touch(pg, cdp, "touchEnd", 0, 0)        # (a tap outside: span gone)
+    pg.wait_for_timeout(600)
+    _touch(pg, cdp, "touchStart", X(0.6), y); _touch(pg, cdp, "touchEnd", 0, 0)
+    _touch(pg, cdp, "touchStart", X(0.6), y); _touch(pg, cdp, "touchEnd", 0, 0)
+    assert pg.evaluate(sel) == "hidden"
     assert o.errors == []
 
 
@@ -747,3 +808,19 @@ def test_ozone_is_with_the_current_conditions_and_the_air_section_is_only_the_ch
     o.pg.wait_for_selector("#chartAir svg", timeout=5000)
     assert o.pg.locator("#airSection #chartAir svg").count() == 1 and o.pg.locator("#airSection .card:not(.chart)").count() == 0
     assert o.errors == []
+
+
+@pytest.mark.parametrize("width", [390, 1000])
+def test_inside_a_frame_the_page_has_only_a_small_gap_above_the_title(open_page, width):
+    """Home Assistant (and the map's window) put the page in an iframe under their own bar: no big gap of ours."""
+    top = lambda pg: pg.evaluate("document.querySelector('header h1').getBoundingClientRect().top")
+    alone = open_page(width=width)
+    gap_alone = top(alone.pg)
+    framed = open_page(width=width)
+    framed.pg.goto(ORIGIN + "/frame-host")                  # (a page that holds /location in an iframe)
+    inner = framed.pg.frames[-1]
+    inner.wait_for_selector("#content:not([hidden]) #hero .temp", timeout=30000)
+    assert inner.evaluate("document.documentElement.classList.contains('framed')")
+    gap = inner.evaluate("document.querySelector('header h1').getBoundingClientRect().top")
+    assert gap <= 10 and gap < gap_alone or width <= 600 and gap <= 10, (gap, gap_alone)
+    assert not alone.pg.evaluate("document.documentElement.classList.contains('framed')")

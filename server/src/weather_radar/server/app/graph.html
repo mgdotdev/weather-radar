@@ -423,13 +423,22 @@
     const { curves, records, days } = STATE
     const lines = curves.map((c, i) => ({ key: `c${i}`, label: `${pretty(c.param)} (${nice(c.unit)})`,
                                          color: COLORS[i % COLORS.length], dash: DASHES[Math.min(i, DASHES.length - 1)] }))
-    const legendH = 24, height = Math.max(120, window.innerHeight - top - legendH - 10)
-    WRChart.draw(host, records, days, {
-      title: '', clock: true, minZoom: 30 * 60, height, lines,
+    const spec = {
+      title: '', clock: true, timeTicks: true, minZoom: 30 * 60, lines,
       tip: (x) => curves.map((c, i) => `${pretty(c.param)}: ${two(x[`c${i}`])} ${nice(c.unit)}`),
       range: ({ hours: hs }) => rangeLines(curves, hs),
       summary: () => `${curves.map((c) => pretty(c.param)).join(', ')} over the forecast. Use the arrow keys to read each minute, and Shift with the arrows to summarise a stretch.`,
-    })
+    }
+    // Fill the window to its bottom edge, never past it (the page doesn't scroll, so anything past is cut off: the
+    // time labels first). The legend can take more than one line, so draw, measure, and draw again to fit.
+    spec.height = Math.max(120, window.innerHeight - top - 24 - 10)
+    WRChart.draw(host, records, days, spec)
+    const svgEl = host.querySelector('svg')
+    const over = svgEl ? Math.ceil(svgEl.getBoundingClientRect().bottom - (window.innerHeight - 4)) : 0
+    if (over > 0) {
+      spec.height = Math.max(120, spec.height - over)
+      WRChart.draw(host, records, days, spec)
+    }
     // a note for anything that couldn't be drawn
     if (STATE.notes.length) {
       const legend = host.querySelector('.legend')

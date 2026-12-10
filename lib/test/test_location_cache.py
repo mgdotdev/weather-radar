@@ -203,7 +203,8 @@ def test_a_cached_page_never_shows_the_gathering_message_and_the_uncached_one_do
     # and before the first paint (in <head>): the theme, and (only with the forecast in the page) held unseen
     head_hot, head_cold = hot.split("</head>")[0], cold.split("</head>")[0]
     assert 'root.setAttribute("data-theme"' in head_hot and 'root.setAttribute("data-theme"' in head_cold
-    assert 'classList.add("preloading")' in head_hot and 'classList.add("preloading")' not in head_cold
+    assert 'classList.add("preloading")' not in head_cold
+    assert 'classList.add("preloading")' not in head_hot          # (its top is server-rendered: nothing to wait for)
 
 
 def test_the_route_serves_the_cached_page_for_the_remembered_zone_and_notes_new_ones(client, store):

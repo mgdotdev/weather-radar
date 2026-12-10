@@ -61,14 +61,17 @@ Then open `/admin`, sign in with your admin password, and mint an access token.
 - **Access control:** `/health` is unauthenticated (for liveness checks);
   everything under `/api/` and the map UI require the access token, supplied as
   `?token=...` or the `X-Access-Token` header.
-- **Hot cache:** `/admin/hotcache` (admin login) lists the map and graph URLs the server keeps built in
+- **Hot cache:** `/admin/hotcache` (admin login) lists the map, graph and location URLs the server keeps built in
   the background, so opening them finds everything computed. A map URL keeps one model's forecast bundle
   and its pins' graphs warm. Tick **Every model** on a map URL (when adding it, or on its row later) to
   build a bundle, and warm the pins' graphs, for every model in the legend's dropdown too (17 at the
   moment), so switching models there is instant. That is one bundle per model for that area: more build time
   (the first pass, and each new forecast cycle, builds them after refreshing the models in use) and disk, so
   turn it on for the areas you really use. A bundle is keyed by the area (`lat`, `lon`, `width`, `height`),
-  so open the map with the same area.
+  so open the map with the same area. The page's **Clear cache** button empties everything computed (the
+  cached location pages, the point series and the map bundles) after a confirmation; the watched URLs
+  are rebuilt on the builder's next pass (a minute or so, longer just after a restart) and anything else the
+  next time it's opened. The downloaded forecasts, the watch list and the access tokens are not touched.
 - **Memory and disk:** a decoded NBM forecast frame is ~30 MB and a forecast has 108 of them per
   element (the wind layer reads four), so holding them in every worker's memory needs ~13 GB *per
   worker* for wind alone; a NAQFC (air quality) frame is ~12 MB, 72 per cycle per pollutant, ~0.9 GB
@@ -117,7 +120,7 @@ on, anything you change inside the preview (pins, zoom, legend position) flows
 back into the controls.
 
 `/graph-preview/` does the same for the forecast **graph** page: add or change
-curves, set the point and time step, switch the compact Home Assistant layout
+curves, set the point, switch the compact Home Assistant layout
 (`ha=true`) and dark mode, and set the title — click, drag or resize the title
 inside the preview and the controls follow. The two previews link to each other.
 
@@ -149,7 +152,7 @@ survive a reload and a model switch, and invalid values are ignored. On
 place, and panning inside the preview fills them in.
 
 **Location overview** (`/location/?lat=…&lon=…`, a pin box's 🌤️ button, or right-click the map > "Location overview"; optional
-`name=` titles it, `tz=` sets the time zone the days are cut in (default: your browser's), `theme=light|dark`
+`name=` titles it, `tz=` sets the time zone the days are cut in (default: your browser's, remembered in a cookie), `theme=light|dark`
 (default follows the device)) pulls everything about one spot onto one page: the weather now, the next 48 hours
 hour by hour, charts of temperature, precipitation, wind and air quality, a card per day (high and low, rain
 and snow, wind, sunrise and sunset), and a "worth knowing" list. Each item in that list is worked out from the
@@ -157,9 +160,16 @@ forecast numbers by plain rules (feels-like of 95°F or more or 0°F or less, fr
 a storm's total rain or snow, visibility under a mile, AQI over 100, a 20°F change in the daily high), so it
 says what the numbers say; NBM here has no chance-of-precipitation or thunderstorm data, so none is claimed.
 It isn't an official forecast. The data is `/api/models/outlook?lat=…&lon=…&tz=…`. Watching
-`/location/?lat=…&lon=…` (add it on the admin hot-cache page) keeps all 14 series the page reads computed as each
-forecast cycle lands. A map kept hot for **every model** also keeps each of its pins' location pages warm (those grids are
-loaded for the other layers anyway); a map watched for its own layer only warms its pins' graphs. The old daily
+`/location/?lat=…&lon=…` (add it on the admin hot-cache page) keeps all 20 series the page reads computed as each
+forecast cycle lands, and keeps the page itself built: the forecast is embedded in server-rendered HTML for each
+time zone viewers use (the server's own, a `tz=` in a watched URL, and each zone a viewer's browser reports, up to
+8 per place), so it opens at once, and the "now" part is refreshed every 30 s on its own. Every pin of every
+watched map is kept this way too (a map kept hot for **every model** has those grids loaded already; for a map
+watched for its own layer the other models are read for them). `WR_LOCATION_DEFAULT_TZ` sets the server's zone
+(else `TZ`, else the system's, else UTC; a container has no zone set, so it is UTC). The charts show the readout of the
+minute under the pointer or finger; on a touch screen, slide to read it, let go and tap again (within about
+half a second) to start a span, then slide to size it (a tap in it zooms, a double tap zooms out); with a mouse, drag.
+Sample data (`fixture=1`) is never cached. The old daily
 cards page is still served at `/forecast/?model=…&lat=…&lon=…`, but nothing links to it.
 
 A pin box's graph (📈) and location (🌤️) buttons open those pages in a window over
@@ -173,7 +183,8 @@ Settings for the graphs the map opens go in the map URL under a `graph.` prefix,
 reach every graph (a pin's 📈 window and the right-click "See graph") as that graph's own
 parameter: `graph.titleSize=30&graph.titleX=120&graph.titleY=60` sizes and places the
 graph's title, `graph.dark_mode=false` gives a light graph, `graph.ha=true` the compact
-layout, `graph.dt=900` a 15-minute step (the hot cache pre-warms pin graphs at that step).
+layout. (A graph plots a point for every minute, so there is no time step; a `dt` is ignored.) The hot cache keeps
+those minute series warm for a pin's graph.
 A pin's name is the title of its graph and wins over `graph.title`, which names the
 graphs that have no pin. `models`, `lat`, `lon`, `token` and `fixture` are the map's to
 set and are ignored under the prefix; empty values are skipped. The prefix survives
@@ -249,6 +260,7 @@ Key environment variables (see `.env.example` for the full list):
 | `WR_WORKERS` | uvicorn worker count. |
 | `NBM_CYCLE_PENDING_RECHECK_SECONDS` / `NBM_CYCLE_SETTLE_SECONDS` | A new NBM cycle is only used once NOAA has finished uploading it (as many hours, as far out, as the one in use); until then it is looked at every 60 s, and used anyway after 1800 s. |
 | `WR_OPEN_FILES` | Soft open-file limit each process raises itself to, up to the hard limit (default `65536`). Every memory-mapped decoded frame holds a file descriptor, and a worker maps thousands; past the limit every file open fails. If descriptors still run low, frames are read into memory instead of mapped (logged once a minute). `docker-compose.yml` sets `ulimits.nofile` to match. |
+| `WR_LOCATION_DEFAULT_TZ` | IANA time zone (e.g. `America/Los_Angeles`) the hot location pages are built for before any viewer asks. Default: the server's own zone (`TZ`, `/etc/localtime`), else UTC. |
 | `WR_DECODED_STORE` | `0` keeps decoded forecast frames (NBM and NAQFC) in each worker's memory (as float32) instead of the shared memory-mapped files below. |
 | `CACHE_DIR` / `WR_AUTH_DIR` / `LOG_DIR` | State locations (default `/data`). |
 

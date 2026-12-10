@@ -618,9 +618,16 @@ def forecast(model: str, lat: float, lon: float, days: int = 0, name: str = None
 TZ_COOKIE = "wr_tz"           # the viewer's time zone, remembered by the location page (see locationcache)
 
 
-def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null"):
+def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null", name=None, ssr=None):
     """The location page's HTML with each value given as a JavaScript literal (see script_json): the place's
-    name, the tz= override, the theme, and the forecast embedded in it (or null: the page fetches it)."""
+    name, the tz= override, the theme, and the forecast embedded in it (or null: the page fetches it).
+
+    `name` (text) titles the page. `ssr`: markup already rendered for the page's top (see locationssr), as
+    {"hero", "notable", "daily", "air_hidden" (the attribute text), "title_text", "head_title"}: what the hot pages'
+    builder leaves as slots for each request to fill. Without it the page renders them itself."""
+    from html import escape
+    from weather_radar.server.locationssr import to_fixed
+    titled = name or ""
     with open(LOCATION_HTML) as f:
         template = Template(f.read())
     return template.render({
@@ -632,6 +639,15 @@ def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null"):
         "embedded": embedded_js,
         "preloaded": embedded_js != "null",       # (the forecast is in the page: no "Gathering ..." while it draws)
         "chart_js": chart_js(),
+        "ssr": "true" if ssr else "false",        # (the JavaScript literal; ssr_on: the template's own test)
+        "ssr_on": bool(ssr),
+        "ssr_hero": ssr["hero"] if ssr else "",
+        "ssr_notable": ssr["notable"] if ssr else "",
+        "ssr_daily": ssr["daily"] if ssr else "",
+        "air_hidden": ssr["air_hidden"] if ssr else " hidden",
+        "title_text": ssr["title_text"] if ssr else escape(titled or "Location overview"),
+        "head_title": ssr["head_title"] if ssr else escape((titled + " — " if titled else "") + "Location overview"),
+        "subtitle": f"{to_fixed(float(lat), 4)}, {to_fixed(float(lon), 4)}",
     })
 
 
@@ -658,5 +674,5 @@ def location(lat: float, lon: float, name: str = None, tz: str = None, theme: st
             locationcache.note_zone(lat, lon, zone)
         except Exception:
             logger.warning("cached location page failed for %s,%s; serving it uncached", lat, lon, exc_info=True)
-    return location_page(lat, lon, script_json(name or ""), script_json(tz or ""), script_json(theme))
+    return location_page(lat, lon, script_json(name or ""), script_json(tz or ""), script_json(theme), name=name)
 

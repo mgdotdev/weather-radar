@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Location overview</title>
+  <title>{{head_title}}</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -27,8 +27,11 @@
     a { color: var(--accent); }
     .wrap { max-width: 1100px; margin: 0 auto; padding: 0 20px 36px; }
     header { padding: 20px 0 8px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
-    header h1 { margin: 0; font-size: 22px; font-weight: 700; }
+    header h1 { margin: 0; font-size: 32px; line-height: 1.15; font-weight: 700; }
     header .sub { color: var(--muted); font-size: 13px; flex: 1 1 auto; }
+    /* inside a frame (Home Assistant, the map's window): the host already has its own bar and notch room, so no
+       top gap of ours at any width, and no safe-area inset (some app webviews report the device's, not the frame's) */
+    .framed header { padding: 10px 0 2px; }
     h2 { font-size: 15px; margin: 26px 0 10px; font-weight: 700; letter-spacing: 0.01em; }
     .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
     .msg { color: var(--muted); font-size: 14px; padding: 28px 0; }
@@ -131,7 +134,8 @@
     @media (max-width: 600px) {
       .wrap { padding: 0 max(12px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
       header { padding: max(6px, env(safe-area-inset-top)) 0 2px; }
-      header h1 { font-size: 20px; overflow-wrap: anywhere; }
+      .framed header { padding: 8px 0 2px; }
+      header h1 { font-size: 28px; overflow-wrap: anywhere; }
       h2 { margin: 20px 0 8px; }
       .card { border-radius: 12px; }
       .hero { padding: 14px; gap: 14px; }
@@ -170,7 +174,8 @@
       var theme = {{theme}}, root = document.documentElement;
       root.setAttribute("data-theme", theme === "auto"
         ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : theme);
-      {% if preloaded %}root.classList.add("preloading");
+      try { if (window.self !== window.top) root.classList.add("framed"); } catch (e) { root.classList.add("framed"); }   // (in a frame: the host draws the title bar)
+      {% if preloaded and not ssr_on %}root.classList.add("preloading");
       setTimeout(function () { root.classList.remove("preloading"); }, 2000);{% endif %}
     })();
   </script>
@@ -178,20 +183,20 @@
 <body>
   <div class="wrap">
     <header>
-      <h1 id="title">Location overview</h1>
-      <div class="sub" id="subtitle" aria-live="polite"></div>
+      <h1 id="title">{{title_text}}</h1>
+      <div class="sub" id="subtitle" aria-live="polite">{{subtitle}}</div>
     </header>
     <div id="msg" class="msg" role="status" aria-live="polite"{% if preloaded %} hidden{% endif %}>Gathering the forecast for this location…</div>
-    <main id="content" hidden>
-      <section class="card hero" id="hero" aria-label="Current conditions"></section>
-      <section aria-labelledby="hNotable"><h2 id="hNotable">Worth knowing</h2><div id="notable" class="notable"></div></section>
-      <section aria-labelledby="hDays"><h2 id="hDays">Day by day</h2><div class="card days" id="daily"></div></section>
+    <main id="content"{% if not ssr_on %} hidden{% endif %}>
+      <section class="card hero" id="hero" aria-label="Current conditions">{{ssr_hero}}</section>
+      <section aria-labelledby="hNotable"><h2 id="hNotable">Worth knowing</h2><div id="notable" class="notable">{{ssr_notable}}</div></section>
+      <section aria-labelledby="hDays"><h2 id="hDays">Day by day</h2><div class="card days" id="daily">{{ssr_daily}}</div></section>
       <section aria-labelledby="hHours">
         <h2 id="hHours">Temperature and wind</h2>
         <div class="card chart" id="chartTemp" style="margin-top:0"></div>
         <div class="card chart" id="chartWind"></div>
       </section>
-      <section aria-labelledby="hAir" id="airSection" hidden>
+      <section aria-labelledby="hAir" id="airSection"{{air_hidden}}>
         <h2 id="hAir">Air quality</h2>
         <div class="card chart" id="chartAir"></div>
       </section>
@@ -234,6 +239,9 @@
     // A hot point's page comes with its forecast already in it: {outlook, now} (see the server's locationcache),
     // so the first draw needs no request. null: fetch it.
     const EMBEDDED = {{embedded}};
+    // The hero, "Worth knowing" and "Day by day" came rendered by the server (see its locationssr): the first draw
+    // leaves them be and only wires up the day rows.
+    const SSR = {{ssr}};
     const REFRESH_MS = 10 * 60 * 1000;
 
     // ---- theme: light, dark, or follow the device ----
@@ -402,26 +410,38 @@
           h("div", { class: "pp", text: rain }),
           h("div", { class: "ww" }, x.wind_max === null ? "" : `Wind ${num(x.wind_max)} mph${x.compass ? " " + x.compass : ""}${x.gust_max !== null && x.gust_max > x.wind_max + 1 ? `, gusts ${num(x.gust_max)}` : ""}`,
             x.sunrise ? h("div", { class: "sun", text: `☀ ${at(fmt.clock, x.sunrise)} – ${x.sunset ? at(fmt.clock, x.sunset) : "—"}` }) : null));
-        const label = i === 0 ? "Today" : `${at(fmt.dow, mid)} ${at(fmt.date, mid)}`;
-        // A day's hour strip is built the first time it's opened (most never are, and they're most of the page)
-        const inner = h("div", { class: "inner" });
-        const fill = () => {
-          if (inner.firstChild) return;
-          const todays = d.hourly.filter((hr) => hr.t >= x.start && hr.t < x.end);
-          inner.append(todays.length ? hourStrip(todays, d.hourly[0].t, label) : h("div", { class: "none", text: "No hourly detail for this day." }));
-        };
-        if (open) fill();
-        const panel = h("div", { class: `hours${open ? " open" : ""}`, id: panelId }, inner);
-        const toggle = () => {                         // select a day to show its hours; again to hide them
-          const show = !panel.classList.contains("open");
-          if (show) fill();
-          panel.classList.toggle("open", show);
-          row.setAttribute("aria-expanded", show ? "true" : "false");
-          if (show) OPEN_DAYS.add(x.date); else OPEN_DAYS.delete(x.date);
-        };
-        row.addEventListener("click", toggle);
-        row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(); } });
+        const panel = h("div", { class: `hours${open ? " open" : ""}`, id: panelId }, h("div", { class: "inner" }));
+        wireDay(row, panel, x, i, d);
         root.append(h("div", { class: "dayItem" }, row, panel));
+      });
+    }
+    // A day row's behaviour: select it to show its hours, again to hide them. The hour strip is built the first
+    // time it's opened (most never are, and they're most of the page).
+    function wireDay(row, panel, x, i, d) {
+      const mid = x.start + 12 * 3600, label = i === 0 ? "Today" : `${at(fmt.dow, mid)} ${at(fmt.date, mid)}`;
+      const inner = panel.querySelector(".inner");
+      const fill = () => {
+        if (inner.firstChild) return;
+        const todays = d.hourly.filter((hr) => hr.t >= x.start && hr.t < x.end);
+        inner.append(todays.length ? hourStrip(todays, d.hourly[0].t, label) : h("div", { class: "none", text: "No hourly detail for this day." }));
+      };
+      if (panel.classList.contains("open")) fill();
+      const toggle = () => {
+        const show = !panel.classList.contains("open");
+        if (show) fill();
+        panel.classList.toggle("open", show);
+        row.setAttribute("aria-expanded", show ? "true" : "false");
+        if (show) OPEN_DAYS.add(x.date); else OPEN_DAYS.delete(x.date);
+      };
+      row.addEventListener("click", toggle);
+      row.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(); } });
+    }
+    // The server-rendered day rows: the same behaviour, on the rows that are already there.
+    function hydrateDaily(d) {
+      document.querySelectorAll("#daily .dayItem").forEach((item) => {
+        const row = item.querySelector(".day"), panel = item.querySelector(".hours");
+        const i = d.daily.findIndex((x) => x.date === row.dataset.date);
+        if (i >= 0) wireDay(row, panel, d.daily[i], i, d);
       });
     }
 
@@ -478,7 +498,7 @@
       scheduleChart(document.getElementById("chartTemp"), () => WRChart.draw(document.getElementById("chartTemp"), hours, d.daily, {
         title: "Temperature and precipitation", curves: d.curves, lines: [{ key: "temp", label: "Temperature (°F)", color: "var(--temp)" }, { key: "feels", label: "Feels like (°F)", color: "var(--feels)", dash: "5 4" }],
         bars: [{ key: "precip", label: "Precipitation (in/hr)", color: "var(--rain)" }, { key: "snow", label: "Snowfall (in/hr)", color: "var(--gust)" }],
-        tip: (x) => [`${num(x.temp)}°F, feels like ${num(x.feels)}°F`, `${x.condition || ""}`, x.precip > 0.004 ? `${inches(x.precip)}/hr${x.snow > 0.05 ? `, ${num(x.snow, 1)} in snow` : ""}` : "No precipitation"],
+        tip: (x) => [`${num(x.temp)}°F, feels like ${num(x.feels)}°F`, `${x.condition || ""}`, [x.precip > 0.004 ? `${inches(x.precip)}/hr` : null, x.snow > 0.004 ? `${inches(x.snow)}/hr snow` : null].filter(Boolean).join(", ") || "No precipitation"],
         range: ({ a, b, hours: hs }) => {
           const t = vals(hs, "temp"), f = vals(hs, "feels");
           const rain = grew(d.accum && d.accum.precip, a, b) ?? vals(hs, "precip").reduce((n, v) => n + v, 0);
@@ -579,12 +599,13 @@
       // In stages, cheapest and highest first: the top is shown as soon as it's drawn (about a millisecond), the
       // days on the next frame, the charts as they come near the screen. A newer load supersedes an older one's
       // remaining stages.
-      const gen = ++DRAWS;
-      renderHero(data); renderNotable(data); renderAir(data); renderFootnote(data);
+      const gen = ++DRAWS, rendered = first && SSR;           // (the server drew the top and the days already)
+      if (!rendered) { renderHero(data); renderNotable(data); }
+      renderAir(data); renderFootnote(data);
       document.documentElement.classList.remove("preloading");
       await nextFrame();
       if (gen !== DRAWS) return;
-      renderDaily(data);
+      if (rendered) hydrateDaily(data); else renderDaily(data);
       renderCharts(data);
     }
     let DRAWS = 0;

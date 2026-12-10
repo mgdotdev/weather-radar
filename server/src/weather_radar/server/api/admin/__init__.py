@@ -48,6 +48,25 @@ def _authorize(request: Request):
         )
 
 
+class ClearBody(BaseModel):
+    # Which computed caches to empty (default: all of them; see weather_radar.lib.cacheclear).
+    caches: Optional[list] = None
+
+
+@router.post("/cache/clear", response_class=JSONResponse)
+def cache_clear(request: Request, body: ClearBody = None):
+    """Empty the COMPUTED caches: the hot location pages, the point series and the map bundles (or the ones named).
+    The downloaded forecasts, the watch list and the tokens are never touched. The builder rebuilds the watched
+    ones on its next pass. Returns {"removed": {cache: entries}}."""
+    _authorize(request)
+    from weather_radar.lib import cacheclear
+    kinds = (body.caches if body and body.caches else None) or list(cacheclear.KINDS)
+    try:
+        return {"removed": cacheclear.clear_through_writer(kinds)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 class WatchBody(BaseModel):
     url: str
     # Also keep every model of the legend's dropdown hot for this URL's area. Omitted: leave as it was.

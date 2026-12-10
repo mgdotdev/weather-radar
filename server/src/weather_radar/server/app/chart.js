@@ -25,6 +25,7 @@
     const mk = (o) => new Intl.DateTimeFormat("en-US", { timeZone: zone, ...o });
     fmt.hour = mk({ hour: "numeric" }); fmt.dow = mk({ weekday: "short" }); fmt.dowHour = mk({ weekday: "short", hour: "numeric" });
     fmt.h23 = mk({ hour: "numeric", hourCycle: "h23" }); fmt.clock = mk({ hour: "numeric", minute: "2-digit" });
+    fmt.hm23 = mk({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     fmt.dowClock = mk({ weekday: "short", hour: "numeric", minute: "2-digit" }); fmt.date = mk({ month: "short", day: "numeric" });
     return zone;
   }
@@ -54,7 +55,8 @@
     ["path", { d: "M0,-5.5 L3.8,4.5 L0,2.2 L-3.8,4.5 Z", fill: "var(--wind)", "stroke-linejoin": "round" }],
   ];
   // spec: { title, unit, lines: [{ key, label, color, dash }], height (px; default 210, 180 when narrow), clock (the
-  // readout names the minute, not the hour), minZoom (s; default 3 h), legendExtra (nodes after the legend), arrows: true | falsy (wind arrows in a band over the plot), bars: [{ key, label, color }] (stacked in order, on one scale), tip(hour) -> [lines], range({a, b, hours}) -> [lines] for a dragged stretch, summary }
+  // readout names the minute, not the hour), minZoom (s; default 3 h), legendExtra (nodes after the legend),
+  // timeTicks (label the times along the axis even when not zoomed in), arrows: true | falsy (wind arrows in a band over the plot), bars: [{ key, label, color }] (stacked in order, on one scale), tip(hour) -> [lines], range({a, b, hours}) -> [lines] for a dragged stretch, summary }
   const TAPS = {};                                     // chart id -> the last tap {at, x} (it outlives a redraw: a zoom rebuilds the chart)
   const ZOOM = {};                                     // chart id -> {a, b}: the stretch it is zoomed to (kept across redraws)
   const MIN_ZOOM = 3 * 3600;                           // the closest a chart zooms in, unless spec.minZoom says
@@ -85,7 +87,8 @@
     host.dataset.zoomed = zoom ? "1" : "";
     const tip = h("div", { class: "tip", role: "presentation" });
     const narrow = host.clientWidth < 420;                 // phones: less padding, a shorter plot, no clipping at 320px
-    const W = Math.max(host.clientWidth - (narrow ? 16 : 24), 240), H = spec.height || (narrow ? 180 : 210), L = narrow ? 34 : 40, R = 10, T = spec.arrows ? 26 : 8, B = zoom ? 40 : 26, pw = W - L - R, ph = H - T - B;
+    const W = Math.max(host.clientWidth - (narrow ? 16 : 24), 240), H = spec.height || (narrow ? 180 : 210), L = narrow ? 34 : 40, R = 10, T = spec.arrows ? 26 : 8, B = (zoom || (spec.timeTicks && (W - (narrow ? 34 : 40) - 10) * 60 / ((t1 - t0) || 1) * 720 >= 46)) ? 40 : 26,   // (room for a row of times when there will be one)
+      pw = W - L - R, ph = H - T - B;
     const svg = s("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0", "aria-label": spec.summary(hours) });
     const clipId = `clip-${host.id}`;
     const clip = s("clipPath", { id: clipId });
@@ -122,20 +125,34 @@
       axis.append(s("line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: "currentColor", "stroke-opacity": 0.12 }));
       axis.append(s("text", { x: L - 6, y: Y(v) + 4, "text-anchor": "end" }, `${Math.round(v * 100) / 100}`));
     }
-    if (zoom) {                                            // zoomed in, the days are too wide to say where you are: label the times
-      const perMin = pw * 60 / ((t1 - t0) || 1);
-      const every = [15, 30, 60, 120, 180, 240, 360, 720, 1440].find((n) => n * perMin >= 46) || 1440;   // (minutes)
-      for (let t = Math.ceil(t0 / (every * 60)) * every * 60; t <= t1; t += every * 60) {
-        if (every > 60 && Number(fmt.h23.format(new Date(t * 1000))) % (every / 60)) continue;
+    // The times along the axis (a row above the day names): when zoomed in, where the days are too wide to say
+    // where you are, and always with spec.timeTicks. As many as fit about 46 px apart; none when only one a day would.
+    const perMin = pw * 60 / ((t1 - t0) || 1);
+    const every = [15, 30, 60, 120, 180, 240, 360, 720, 1440].find((n) => n * perMin >= 46) || 1440;   // (minutes)
+    if (zoom || (spec.timeTicks && every < 1440)) {
+      // (a 15-minute grid lines up with the local clock in every zone; the marks are the LOCAL times on the step:
+      // stepping by the step in UTC and testing the local hour missed them all wherever the offset isn't a multiple)
+      for (let t = Math.ceil(t0 / 900) * 900; t <= t1; t += 900) {
+        const [hh, mm] = fmt.hm23.format(new Date(t * 1000)).split(":").map(Number);
+        if ((hh * 60 + mm) % every) continue;
         axis.append(s("line", { x1: X(t), x2: X(t), y1: T, y2: T + ph + 4, stroke: "currentColor", "stroke-opacity": 0.08 }));
         axis.append(s("text", { x: X(t), y: T + ph + 17, "text-anchor": "middle" }, at(every < 60 ? fmt.clock : fmt.hour, t)));
       }
     }
-    for (const dd of days) {                               // day boundaries and labels
+    // Day boundaries and names. A name needs about 34 px; where the days are narrower than that (a long forecast
+    // in a small card), every 2nd, 3rd... day is named instead, at its middle, so the axis is never left unlabelled.
+    const dayPx = pw * 86400 / ((t1 - t0) || 1), nth = Math.max(1, Math.ceil(36 / dayPx));
+    days.forEach((dd, k) => {
       if (dd.start > t0 && dd.start < t1) axis.append(s("line", { x1: X(dd.start), x2: X(dd.start), y1: T, y2: T + ph, stroke: "currentColor", "stroke-opacity": 0.25, "stroke-dasharray": "2 3" }));
-      const a = Math.max(dd.start, t0), b = Math.min(dd.end, t1);
-      if (b > a && X(b) - X(a) > 34) axis.append(s("text", { x: (X(a) + X(b)) / 2, y: H - 8, "text-anchor": "middle" }, at(fmt.dow, dd.start + 12 * 3600)));
-    }
+      const name = at(fmt.dow, dd.start + 12 * 3600);
+      if (nth === 1) {
+        const a = Math.max(dd.start, t0), b = Math.min(dd.end, t1);
+        if (b > a && X(b) - X(a) > 34) axis.append(s("text", { x: (X(a) + X(b)) / 2, y: H - 8, "text-anchor": "middle" }, name));
+      } else if (k % nth === 0) {
+        const mid = dd.start + 12 * 3600, x = X(mid);
+        if (mid > t0 && mid < t1 && x >= L + 14 && x <= W - R - 14) axis.append(s("text", { x, y: H - 8, "text-anchor": "middle" }, name));
+      }
+    });
     svg.append(axis);
     const perHourPx = pw * 3600 / ((t1 - t0) || 1);
     if (spec.arrows) {                                     // the way the wind BLOWS (up is north): the opposite of the bearing it comes from
@@ -216,24 +233,31 @@
     // (a drag must not select the page's text or start the browser's own drag; focus is still given, for the keys)
     svg.addEventListener("mousedown", (ev) => { ev.preventDefault(); svg.focus({ preventScroll: true }); });
     svg.addEventListener("dragstart", (ev) => ev.preventDefault());
-    // Touch: sliding a finger reads out the hours; HOLDING still for a moment and then sliding makes a span (the hold
-    // itself shows nothing: the span appears, from where the finger went down, once it moves sideways). Mouse: a
-    // drag makes a span at once. A tap in the span zooms to it AT ONCE; a second tap soon after (a double tap) zooms
-    // all the way out, so a double tap inside a span just flashes in and out. A tap outside lets go of the span.
-    const HOLD_MS = 380, MOVE_PX = 10, SPAN_PX = 6, DOUBLE_MS = 320;
-    let holdTimer = null;
-    const stopHold = () => { clearTimeout(holdTimer); holdTimer = null; };
+    // Touch: sliding a finger reads out the times. To make a span, slide to where it should start, LET GO, and
+    // within RETAP_MS touch again near there: that touch IS the span, from where the finger was let go to where it
+    // is, and it follows the finger as it slides. (After a plain tap the second touch waits until it moves sideways,
+    // since two still taps are the double tap that zooms out; a tap-and-slide then spans from the tapped point.)
+    // Mouse: a drag makes a span
+    // at once. A tap in the span zooms to it AT ONCE; a second tap soon after (a double tap) zooms all the way out,
+    // so a double tap inside a span just flashes in and out. A tap outside lets go of the span.
+    const MOVE_PX = 10, SPAN_PX = 6, DOUBLE_MS = 320, RETAP_MS = 400, RETAP_PX = 40;
+    let lastRelease = null, hideTimer = null;          // (touch: where and when the finger last let go)
     svg.addEventListener("contextmenu", (ev) => ev.preventDefault());                  // (a long press must not open a menu)
     svg.addEventListener("touchmove", (ev) => { if (drag && (drag.on || drag.armed)) ev.preventDefault(); }, { passive: false });   // (nor scroll the page while spanning)
     svg.addEventListener("pointerdown", (ev) => {
       const touch = ev.pointerType !== "mouse";
-      drag = { x: ev.clientX, t: timeAt(ev), on: false, touch, scrub: false, armed: false };
+      clearTimeout(hideTimer);
+      const r = lastRelease;
+      lastRelease = null;
       try { svg.setPointerCapture(ev.pointerId); } catch (_) {}
+      if (touch && spec.range && r && ev.timeStamp - r.at < RETAP_MS && Math.abs(ev.clientX - r.x) < RETAP_PX) {
+        // a quick second touch where the finger was let go: a span from there (at once after a slide)
+        drag = { x: ev.clientX, t: r.t, on: false, touch, scrub: false, armed: true, after: r.kind };
+        if (r.kind === "scrub") { drag.on = true; setSel(r.t, timeAt(ev)); }
+        return;
+      }
+      drag = { x: ev.clientX, t: timeAt(ev), on: false, touch, scrub: false, armed: false };
       if (!sel) pick(ev);
-      if (touch && spec.range) holdTimer = setTimeout(() => {
-        if (!drag || drag.on || drag.scrub) return;
-        drag.armed = true;                                // held in place: a sideways move now makes a span from here
-      }, HOLD_MS);
     });
     svg.addEventListener("pointermove", (ev) => {
       if (!drag) { if (!sel) pick(ev); return; }
@@ -241,25 +265,36 @@
       if (drag.on) { setSel(drag.t, timeAt(ev)); return; }
       if (drag.touch) {
         if (drag.armed) { if (moved >= SPAN_PX) { drag.on = true; setSel(drag.t, timeAt(ev)); } return; }
-        if (moved >= MOVE_PX) { drag.scrub = true; stopHold(); }
-        if (drag.scrub) { if (sel) clearSel(); pick(ev); }
+        if (moved >= MOVE_PX) drag.scrub = true;
+        if (drag.scrub) { if (sel) clearSel(); pick(ev); drag.last = timeAt(ev); }
         return;
       }
       if (moved >= 6 && spec.range) { drag.on = true; setSel(drag.t, timeAt(ev)); } else if (!sel) pick(ev);
     });
     svg.addEventListener("pointerup", (ev) => {
-      stopHold();
       const was = drag; drag = null;
       if (!was) return;
-      if (was.on || was.scrub || was.armed) { delete TAPS[host.id]; return; }   // (a span made, a slide, or just a hold)
+      if (was.on) { delete TAPS[host.id]; return; }                       // (a span was made)
+      if (was.scrub) {                                                    // (a slide: a quick re-tap here makes a span)
+        delete TAPS[host.id];
+        lastRelease = { at: ev.timeStamp, x: ev.clientX, t: was.last === undefined ? was.t : was.last, kind: "scrub" };
+        return;
+      }
+      if (was.armed && was.after !== "tap") return;                       // (re-tapped after a slide, never moved: nothing)
+      if (was.touch && !was.armed) lastRelease = { at: ev.timeStamp, x: ev.clientX, t: was.t, kind: "tap" };
       const last = TAPS[host.id];
-      if (last && ev.timeStamp - last.at < DOUBLE_MS && Math.abs(ev.clientX - last.x) < 24) { delete TAPS[host.id]; zoomOut(); return; }
+      if (last && ev.timeStamp - last.at < DOUBLE_MS && Math.abs(ev.clientX - last.x) < 24) { delete TAPS[host.id]; lastRelease = null; zoomOut(); return; }
       TAPS[host.id] = { at: ev.timeStamp, x: ev.clientX };
       if (sel && was.t >= sel.a && was.t <= sel.b) zoomTo(sel.a, sel.b);
       else if (sel) clearSel();
     });
-    svg.addEventListener("pointercancel", () => { stopHold(); drag = null; });
-    svg.addEventListener("pointerleave", () => { if (!drag) hide(); });
+    svg.addEventListener("pointercancel", () => { drag = null; });
+    // A finger let go keeps its readout up a moment (where a re-tap would start a span); a mouse leaving hides it.
+    svg.addEventListener("pointerleave", (ev) => {
+      if (drag) return;
+      if (ev.pointerType === "mouse") hide();
+      else { clearTimeout(hideTimer); hideTimer = setTimeout(hide, RETAP_MS + 50); }
+    });
     svg.addEventListener("keydown", (ev) => {
       const dir = ev.key === "ArrowRight" ? 1 : ev.key === "ArrowLeft" ? -1 : 0;
       if (dir && ev.shiftKey && spec.range) {                // Shift+arrows: grow a selection from where the reading is

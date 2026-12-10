@@ -38,11 +38,15 @@ from weather_radar.lib import locationstore
 
 logger = logging.getLogger(__name__)
 
-FUTURE_FORMAT = 1                     # bump when a future file's content changes for reasons other than data
+FUTURE_FORMAT = 2                     # bump when a future file's content changes for reasons other than data
+                                      # (2: the page's top is rendered per request: the file keeps the outlook)
 SLOT_NOW = "/*WR_SLOT_NOW*/null"      # (in the cached HTML: filled per request)
 SLOT_NAME = "/*WR_SLOT_NAME*/null"
 SLOT_TZ = "/*WR_SLOT_TZ*/null"
 SLOT_THEME = "/*WR_SLOT_THEME*/null"
+SLOTS_SSR = {"hero": "<!--WR_SLOT_HERO-->", "notable": "<!--WR_SLOT_NOTABLE-->", "daily": "<!--WR_SLOT_DAILY-->",
+             "air_hidden": "<!--WR_SLOT_AIR_HIDDEN-->", "title_text": "<!--WR_SLOT_TITLE-->",
+             "head_title": "<!--WR_SLOT_HEAD_TITLE-->"}
 NOW_INTERVAL_SEC = float(os.environ.get("WR_LOCATION_NOW_INTERVAL_SEC", "30"))
 KEEP_PAST_SEC = 2 * 3600              # hourly series kept in a future file from this long before it was built
 
@@ -158,10 +162,10 @@ def build_future(lat, lon, zone, series, now, sig):
     from weather_radar.server import app, pointseries
     out = outlook.build(series, lat, lon, now, zone)
     embedded = '{"outlook":%s,"now":%s}' % (app.script_json(out), SLOT_NOW)
-    html = app.location_page(lat, lon, SLOT_NAME, SLOT_TZ, SLOT_THEME, embedded)
+    html = app.location_page(lat, lon, SLOT_NAME, SLOT_TZ, SLOT_THEME, embedded, ssr=SLOTS_SSR)
     keep = now - KEEP_PAST_SEC
     hourly = {k: [[t, v] for t, v in pts if t >= keep] for k, pts in series.items() if k in pointseries.OUTLOOK_SOURCES}
-    return {"sig": sig, "built": int(now), "zone": zone, "html": html, "series": hourly,
+    return {"sig": sig, "built": int(now), "zone": zone, "html": html, "series": hourly, "outlook": out,
             "present": sorted(k for k, pts in series.items() if pts and k in pointseries.OUTLOOK_SOURCES)}
 
 
@@ -300,7 +304,23 @@ def serve(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None):
         return None
     now = time.time() if now is None else now
     view = now_for(lat, lon, zone, now, future)
-    return (future["html"].replace(SLOT_NOW, app.script_json(view))
+    html_out = future["html"]
+    if isinstance(future.get("outlook"), dict):
+        # The page's top, rendered as the page would draw it now (see locationssr), so it's in the first paint.
+        from html import escape
+        from weather_radar.server import locationssr
+        data = dict(future["outlook"])
+        if view is not None:
+            data["now"], data["air"] = view["now"], view["air"]
+        parts = locationssr.render(data, zone, now)
+        titled = name or ""
+        fills = {"hero": parts["hero"], "notable": parts["notable"], "daily": parts["daily"],
+                 "air_hidden": " hidden" if parts["air_hidden"] else "",
+                 "title_text": escape(titled or "Location overview"),
+                 "head_title": escape((titled + " — " if titled else "") + "Location overview")}
+        for key, slot in SLOTS_SSR.items():
+            html_out = html_out.replace(slot, fills[key])
+    return (html_out.replace(SLOT_NOW, app.script_json(view))
             .replace(SLOT_NAME, app.script_json(name or ""))
             .replace(SLOT_TZ, app.script_json(tz_param or ""))
             .replace(SLOT_THEME, app.script_json(theme if theme in ("light", "dark") else "auto")))

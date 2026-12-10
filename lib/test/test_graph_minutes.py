@@ -235,3 +235,76 @@ def test_a_failed_load_offers_to_try_again_and_a_curve_with_no_data_is_noted(gra
     pg.click("#status button")
     _ready(pg)
     assert "No forecast data for Dewpoint" in pg.inner_text("#graph .legend")
+
+
+def test_on_touch_a_release_and_retap_makes_a_span_on_the_graph_too(graph):
+    pg = graph()
+    box = _ready(pg)
+    cdp = pg.context.new_cdp_session(pg)
+    y = box["y"] + box["height"] / 2
+    X = lambda f: box["x"] + box["width"] * f
+    touch = lambda kind, x=0: cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": [] if kind == "touchEnd" else [{"x": x, "y": y}]})
+    touch("touchStart", X(0.2))
+    for k in range(1, 6):
+        touch("touchMove", X(0.2 + 0.02 * k))
+    touch("touchEnd")
+    touch("touchStart", X(0.3))
+    for k in range(1, 8):
+        touch("touchMove", X(0.3 + 0.03 * k))
+    touch("touchEnd")
+    assert "average" in pg.inner_text("#graph .tip") and pg.errors == []
+
+
+def _axis(pg):
+    return pg.evaluate("""(() => { const s = document.querySelector('#graph svg').getBoundingClientRect(), texts = [...document.querySelectorAll('#graph svg g.axis text')];
+        return { bottom: s.bottom, inner: innerHeight, times: texts.filter((t) => /[AP]M$/.test(t.textContent)).map((t) => t.textContent),
+                 days: texts.filter((t) => /^[A-Z][a-z]{2}$/.test(t.textContent)).length } })()""")
+
+
+@pytest.mark.parametrize("zone", ["America/Los_Angeles", "Asia/Kolkata"])
+def test_the_times_along_the_axis_are_on_the_local_clock(graph, browser, zone):
+    from fixture_harness import graph_html, serve_api
+    ctx = browser.new_context(viewport={"width": 1000, "height": 560}, timezone_id=zone)
+    ctx.route(f"{ORIGIN}/**", lambda r: r.fulfill(body=graph_html(r.request.url), content_type="text/html") if "/graph/" in r.request.url else serve_api(r))
+    pg = ctx.new_page()
+    m = quote(json.dumps({"observation": ["temperature"]}))
+    pg.goto(f"{ORIGIN}/graph/?models={m}&lat={LAT}&lon={LON}&fixture=1&title=Home")
+    _ready(pg)
+    a = _axis(pg)
+    assert len(a["times"]) >= 8 and a["days"] >= 3
+    h24 = [int(x.split(" ")[0]) % 12 + (12 if x.endswith("PM") else 0) for x in a["times"]]
+    steps = {(b - a_) % 24 for a_, b in zip(h24, h24[1:])}
+    assert len(steps) == 1, a["times"]                                                # (evenly spaced ...)
+    step = steps.pop()
+    assert step in (1, 2, 3, 4, 6, 12) and all(h % step == 0 for h in h24), a["times"]   # (... on the LOCAL clock)
+    ctx.close()
+
+
+def test_the_graph_never_runs_past_the_window_even_with_a_wrapped_legend(graph):
+    pg = graph(models={"observation": ["temperature", "apparent-temperature", "dewpoint"]}, extra="&title=Home", width=420, height=360)
+    _ready(pg)
+    a = _axis(pg)
+    assert pg.locator("#graph .legend").bounding_box()["height"] > 30                  # (it did wrap)
+    assert a["bottom"] <= a["inner"] and a["days"] >= 3
+
+
+@pytest.mark.parametrize("width", [300, 390, 1000])
+def test_an_eleven_day_forecast_in_a_small_card_still_names_its_days(graph, width):
+    """A real forecast is ~11 days: in a Home Assistant card each day is narrower than a name, and they used to all be
+    left out, leaving the axis with no labels at all. Now every 2nd or 3rd is named."""
+    start = 1_800_000_000 - 1_800_000_000 % 86400
+    n = 11 * 24 * 60
+    series = {"uom": "degF", "start": start, "step": 60, "values": [round(40 + 10 * __import__("math").sin(i / 700), 2) for i in range(n)]}
+
+    def long(route):
+        if "/minutes" in route.request.url:
+            route.fulfill(body=json.dumps(series), content_type="application/json")
+            return True
+        return False
+    pg = graph(models={"observation": ["temperature"]}, width=width, height=300, extra="&ha=true", api=long)
+    _ready(pg)
+    a = _axis(pg)
+    assert a["days"] >= 3 and a["bottom"] <= a["inner"], (width, a)
+    xs = pg.evaluate("[...document.querySelectorAll('#graph svg g.axis text')].filter((t) => /^[A-Z][a-z]{2}$/.test(t.textContent)).map((t) => t.getBoundingClientRect())"
+                     ".map((r) => [r.left, r.right])")
+    assert all(b[0] >= a_[1] for a_, b in zip(xs, xs[1:]))                            # (and they never overlap)

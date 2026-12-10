@@ -345,6 +345,14 @@ class _Writer:
         from . import locationstore
         return json.dumps({"status": locationstore.add_zone(dirpath, zone, bool(create))})
 
+    def clear_caches(self, kinds):
+        """Empty the computed caches named (see lib/cacheclear.py). Returns JSON {"status", "removed": {kind: n}}."""
+        from . import cacheclear
+        try:
+            return json.dumps({"status": "ok", "removed": cacheclear.clear(kinds)})
+        except ValueError as e:
+            return json.dumps({"status": "error", "reason": str(e)})
+
     def drop_location(self, dirpath):
         """Stop keeping a location page hot (remove its files)."""
         from . import locationstore
@@ -391,6 +399,7 @@ def run_writer(ready_event=None):
     _CacheManager.register("write_location_file", callable=writer.write_location_file)
     _CacheManager.register("add_location_zone", callable=writer.add_location_zone)
     _CacheManager.register("drop_location", callable=writer.drop_location)
+    _CacheManager.register("clear_caches", callable=writer.clear_caches)
 
     mgr = _CacheManager(
         address=(CACHE_WRITER_HOST, CACHE_WRITER_PORT),
@@ -428,6 +437,7 @@ _CacheClient.register("list_watched")
 _CacheClient.register("write_location_file")
 _CacheClient.register("add_location_zone")
 _CacheClient.register("drop_location")
+_CacheClient.register("clear_caches")
 
 class WriterUnavailable(Exception):
     """Raised when the cache-writer process can't be reached, so callers can
@@ -582,6 +592,15 @@ def add_location_zone(dirpath, zone, create=False):
 
 def drop_location(dirpath):
     return _status("drop_location", dirpath)
+
+
+def clear_caches(kinds):
+    """Have the WRITER empty the computed caches named (lib/cacheclear). Returns {kind: entries removed}; raises
+    ValueError for an unknown kind, WriterUnavailable if the writer can't be reached."""
+    resp = json.loads(_value(_invoke("clear_caches", list(kinds))))
+    if resp.get("status") != "ok":
+        raise ValueError(resp.get("reason", "clear failed"))
+    return resp["removed"]
 
 
 def watch(url, all_models=None):
