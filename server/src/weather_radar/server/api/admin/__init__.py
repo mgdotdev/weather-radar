@@ -158,3 +158,40 @@ def hotcache_remove(request: Request, url: str):
         return hotcache.unwatch(url)
     except hotcache.HotCacheUnavailable:
         raise HTTPException(status_code=503, detail="hot-cache unavailable")
+
+
+class PinnedTokenBody(BaseModel):
+    url: str                                  # a watched URL (a map, a location or a graph)
+    label: str = ""
+    ttl_seconds: Optional[float] = None
+
+
+@router.post("/hotcache/token", response_class=JSONResponse)
+def hotcache_token(request: Request, body: PinnedTokenBody):
+    """Mint an access token PINNED to one watched URL: it opens that URL (and what its page then asks for, its
+    pins' pages included) and nothing else, and stops working when the URL leaves the watch list (see
+    weather_radar.server.scope). The secret is returned ONCE, with the URL to open (`url`: the watched URL with
+    `token=` added)."""
+    _authorize(request)
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    from weather_radar.server import scope
+    url = hotcache.normalize_watch_url((body.url or "").strip())
+    if not url:
+        raise HTTPException(status_code=400, detail="url is required")
+    if body.ttl_seconds is not None and body.ttl_seconds <= 0:
+        raise HTTPException(status_code=400, detail="ttl_seconds must be positive")
+    try:
+        watched = hotcache.list_watched()
+    except hotcache.HotCacheUnavailable:
+        raise HTTPException(status_code=503, detail="hot-cache unavailable")
+    if url not in ((watched or {}).get("urls") or ()):
+        raise HTTPException(status_code=404, detail="that URL is not on the watch list")
+    if not scope.supported(url):
+        raise HTTPException(status_code=400,
+                            detail="a token can be pinned to a map, location or graph URL only")
+    created = auth.generate_token(label=body.label or "pinned: " + url, ttl_seconds=body.ttl_seconds,
+                                  hotcache_url=url)
+    parts = urlsplit(url)
+    query = parse_qsl(parts.query, keep_blank_values=True) + [("token", created["token"])]
+    return {"ok": True, "created": created,
+            "url": urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))}

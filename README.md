@@ -72,6 +72,56 @@ Then open `/admin`, sign in with your admin password, and mint an access token.
   cached location pages, the point series and the map bundles) after a confirmation; the watched URLs
   are rebuilt on the builder's next pass (a minute or so, longer just after a restart) and anything else the
   next time it's opened. The downloaded forecasts, the watch list and the access tokens are not touched.
+- **Pinned tokens:** on `/admin/hotcache`, a row's **Pin token** button makes an access token tied to that one
+  watched URL (a map, a location or a graph) and gives the link with `&token=...` added. The token opens that URL
+  and what its page asks for, and nothing else: no other area or point, no search, no `/api/models/point`, no adding
+  to the hot cache. A map is locked to its area (lat, lon, width, height), so "Center map here", "Capture area" and
+  "Draw observed area" are refused. The map page locks itself to match: panning and zooming are off, the
+  right-click menu's items are greyed out, pins can't be added, moved or removed, and the model dropdown and
+  time-step buttons are disabled. A pinned token never makes the server compute: it is answered only from what the
+  hot cache has already built (the map's bundle, the cached point series, the cached location pages and their
+  "now"), and anything else gets a 503 `not_computed`, so a page opened before the builder's first pass shows as
+  not ready rather than starting a build.
+- **Rate-limiting pinned tokens at a reverse proxy:** a pinned token always starts with `p_` (a full token never
+  does), and it is accepted only as the `?token=` query parameter (not the `X-Access-Token` header or the
+  `wr_token` cookie, which is never set for one), so a proxy sees every pinned request's token in the URL. With
+  Caddy built with [caddy-ratelimit](https://github.com/mholt/caddy-ratelimit)
+  (`xcaddy build --with github.com/mholt/caddy-ratelimit`):
+
+  ```caddyfile
+  {
+  	order rate_limit before reverse_proxy
+  }
+
+  weather.example.com {
+  	rate_limit {
+  		zone pinned_token {              # one bucket per pinned token
+  			match {
+  				vars_regexp {query.token} ^p_
+  			}
+  			key    {query.token}
+  			events 120
+  			window 1m
+  		}
+  		zone admin_login {               # password guessing, per client
+  			match {
+  				path /api/auth/login /api/auth/login-token
+  			}
+  			key    {remote_host}
+  			events 5
+  			window 1m
+  		}
+  	}
+  	reverse_proxy localhost:8000
+  }
+  ```
+
+  One map view is about 5-20 requests (the page, its config, the range, the frame streams, a pin's pages), and the
+  location page refreshes itself, so leave headroom. Pinned tokens made before this change don't have the prefix:
+  make new ones. Only its own model works, or every
+  model of the legend's dropdown if the URL is kept hot for **Every model**. Each pin of a map also opens its
+  location, forecast and graph pages. The token stops working if the URL is removed from the list, and is
+  revoked like any other under `/admin/tokens` (which shows its scope).
 - **Memory and disk:** a decoded NBM forecast frame is ~30 MB and a forecast has 108 of them per
   element (the wind layer reads four), so holding them in every worker's memory needs ~13 GB *per
   worker* for wind alone; a NAQFC (air quality) frame is ~12 MB, 72 per cycle per pollutant, ~0.9 GB

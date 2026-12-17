@@ -184,6 +184,9 @@ def _install_access_control(server):
     tokens are configured the app is open (dev default); localhost is also
     always allowed so a local dev run is never locked out.
 
+    A token may be PINNED to one watched hot-cache URL (see weather_radar.server.scope): it is then valid
+    only for what that URL has hot (the page, its data, its pins' pages), not for the rest of the app.
+
     EXEMPT paths (never token-gated): /health, and the admin surface
     (/admin, /api/admin/... and the admin login/token endpoints), which carry
     their OWN password-based auth. This lets an operator reach the admin page
@@ -192,6 +195,7 @@ def _install_access_control(server):
     from starlette.requests import Request
     from starlette.responses import JSONResponse, RedirectResponse
     from weather_radar.lib import auth
+    from weather_radar.server import scope
 
     EXEMPT_PREFIXES = ("/health", "/admin", "/api/admin", "/api/auth",
                        "/not-authorized", "/login")
@@ -209,19 +213,41 @@ def _install_access_control(server):
         # an operator can reach /admin/tokens to mint the first token. If no
         # tokens AND no admin password are configured, nothing is reachable;
         # server() logs a loud warning at startup in that case.)
-        supplied = (request.query_params.get("token")
+        from_query = request.query_params.get("token")
+        supplied = (from_query
                     or request.headers.get("X-Access-Token")
                     or request.cookies.get("wr_token"))
-        if auth.verify_access_token(supplied):
+        entry = auth.lookup_access_token(supplied)
+        stale_pinned_cookie = False
+        if entry is not None and auth.token_scope(entry) is not None and supplied != from_query:
+            # A pinned token is accepted ONLY as ?token= (so a reverse proxy can always see it, and rate-limit
+            # by it; see the README). From the header or the cookie it counts as no token at all.
+            stale_pinned_cookie = supplied == request.cookies.get("wr_token")
+            entry, supplied = None, None
+        if entry is not None:
+            pinned = auth.token_scope(entry)
+            if pinned is not None and not scope.check(pinned, request.method, path,
+                                                      request.query_params):
+                # A token pinned to a hot-cache URL: valid, but not for this. (A dead end like a wrong
+                # token: re-logging in wouldn't help, and it must never fall back to the login flow.)
+                if path.startswith("/api"):
+                    return JSONResponse({"error": "forbidden",
+                                         "detail": "this token is limited to one hot-cache URL"},
+                                        status_code=403)
+                return RedirectResponse("/not-authorized", status_code=302)
+            if pinned is not None:
+                scope.mark_cache_only(request)    # answered only from what is already computed
             response = await call_next(request)
             # Best-effort cookie so same-origin navigations don't need the
             # token re-appended (ignored by ITP in cross-origin iframes, which
-            # is why the token also threads through the URL/API calls).
-            try:
-                response.set_cookie("wr_token", supplied, max_age=7 * 24 * 3600,
-                                    httponly=True, secure=True, samesite="none")
-            except Exception:
-                pass
+            # is why the token also threads through the URL/API calls). Never
+            # for a pinned token: it must always ride the URL (see above).
+            if pinned is None:
+                try:
+                    response.set_cookie("wr_token", supplied, max_age=7 * 24 * 3600,
+                                        httponly=True, secure=True, samesite="none")
+                except Exception:
+                    pass
             return response
 
         # Unauthorized. API / XHR callers get a JSON 401. For a top-level PAGE
@@ -239,9 +265,13 @@ def _install_access_control(server):
             nxt = request.url.path
             if request.url.query:
                 nxt += "?" + request.url.query
-            return RedirectResponse("/login?next=" + quote(nxt, safe=""),
-                                    status_code=302)
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+            refused = RedirectResponse("/login?next=" + quote(nxt, safe=""), status_code=302)
+        else:
+            refused = JSONResponse({"error": "unauthorized"}, status_code=401)
+        if stale_pinned_cookie:
+            # (a pinned token in the cookie, set before pinned tokens stopped being put there)
+            refused.delete_cookie("wr_token", secure=True, httponly=True, samesite="none")
+        return refused
 
 
 def _path_exempt(path, prefixes):

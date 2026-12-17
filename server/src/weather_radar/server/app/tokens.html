@@ -8,7 +8,7 @@
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, system-ui, sans-serif;
       background: #f3f4f6; color: #1f2430; }
-    .wrap { max-width: 760px; margin: 0 auto; padding: 24px; }
+    .wrap { max-width: 1000px; margin: 0 auto; padding: 24px; }
     h1 { font-size: 20px; margin: 0 0 16px; }
     .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px;
       padding: 18px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
@@ -21,7 +21,18 @@
     .danger { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
     .row { display: flex; gap: 10px; align-items: flex-end; }
     .row > div { flex: 1 1 auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; table-layout: fixed; }
+    td.clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    td.nowrap { white-space: nowrap; }
+    tr.tok { cursor: pointer; }
+    tr.tok:hover, tr.tok:focus-visible { background: #f9fafb; outline: none; }
+    tr.tok:focus-visible { box-shadow: inset 0 0 0 2px #93c5fd; }
+    tr.tok .chev { display: inline-block; width: 1em; color: #9ca3af; transition: transform .12s; }
+    tr.tok[aria-expanded=true] .chev { transform: rotate(90deg); }
+    tr.detail > td { background: #f9fafb; padding: 12px 14px 14px 26px; white-space: normal; }
+    dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; font-size: 13px; }
+    dl.facts dt { color: #6b7280; }
+    dl.facts dd { margin: 0; word-break: break-all; }
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #f0f0f0; }
     th { color: #6b7280; font-weight: 600; font-size: 12px; }
     .muted { color: #9ca3af; font-size: 12px; }
@@ -73,7 +84,7 @@
           <button id="logoutBtn" style="background:#f3f4f6;">Sign out</button>
         </div>
         <table>
-          <thead><tr><th>Label</th><th>Token</th><th>Created</th><th>Expires</th><th></th></tr></thead>
+          <thead><tr><th style="width:22%;">Label</th><th style="width:11%;">Token</th><th style="width:24%;">Scope</th><th style="width:15%;">Created</th><th style="width:15%;">Expires</th><th style="width:13%;"></th></tr></thead>
           <tbody id="tokenRows"></tbody>
         </table>
         <div id="noTokens" class="muted hidden" style="padding:10px 0;">No tokens yet.</div>
@@ -136,6 +147,8 @@
       showLogin();
     });
 
+    const openIds = new Set();   // the tokens whose details are open (kept across a reload of the list)
+
     async function loadTokens() {
       const { ok, data } = await api("GET", "/api/auth/tokens");
       if (!ok) { showLogin(); return; }
@@ -145,22 +158,64 @@
       document.getElementById("noTokens").classList.toggle("hidden", tokens.length > 0);
       for (const t of tokens) {
         const tr = document.createElement("tr");
+        tr.className = "tok";
+        tr.tabIndex = 0;
+        tr.setAttribute("role", "button");
+        const detailId = "tokdetail-" + t.id;
+        tr.setAttribute("aria-controls", detailId);
         const exp = t.expired ? "expired" : fmtTime(t.expires);
+        const labelTxt = t.label || "";
         tr.innerHTML =
-          `<td>${escapeHtml(t.label) || "<span class='muted'>(none)</span>"}</td>` +
+          `<td class="clip" title="${escapeHtml(labelTxt)}"><span class="chev" aria-hidden="true">\u25B8</span>${escapeHtml(labelTxt) || "<span class='muted'>(none)</span>"}</td>` +
           `<td><span class="pill">${escapeHtml(t.preview || t.id)}</span></td>` +
-          `<td>${fmtTime(t.created)}</td>` +
-          `<td>${escapeHtml(exp)}</td>` +
+          `<td class="clip" title="${escapeHtml(t.scope || "")}">${t.scope ? escapeHtml(scopeSummary(t.scope)) : "<span class='muted'>whole app</span>"}</td>` +
+          `<td class="nowrap">${fmtTime(t.created)}</td>` +
+          `<td class="nowrap">${escapeHtml(exp)}</td>` +
           `<td style="text-align:right;"></td>`;
         const btn = document.createElement("button");
         btn.className = "danger"; btn.textContent = "Revoke";
-        btn.addEventListener("click", async () => {
+        btn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
           if (!confirm("Revoke this token? Any client using it will lose access.")) return;
           await api("DELETE", `/api/auth/tokens/${encodeURIComponent(t.id)}`);
+          openIds.delete(t.id);
           loadTokens();
         });
+        btn.addEventListener("keydown", (ev) => ev.stopPropagation());
         tr.lastElementChild.appendChild(btn);
+
+        // The full details, in a row of their own under this one.
+        const detail = document.createElement("tr");
+        detail.className = "detail";
+        detail.id = detailId;
+        const facts = [
+          ["Label", labelTxt || "(none)"],
+          ["Token", (t.preview || "") + "  (the secret is only shown when it is made)"],
+          ["ID", t.id],
+          ["Status", t.expired ? "expired" : "active"],
+          ["Created", fmtTime(t.created)],
+          ["Expires", t.expires ? fmtTime(t.expires) + (t.expired ? " (expired)" : "") : "never"],
+          ["Access", t.scope ? "Only the hot-cache URL below, what its page asks for, and the pages of its pins. "
+                              + "Stops working if the URL leaves the watch list."
+                            : "The whole app"],
+        ];
+        if (t.scope) facts.push(["Pinned to", t.scope]);
+        detail.innerHTML = `<td colspan="6"><dl class="facts">` +
+          facts.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join("") + `</dl></td>`;
+
+        const setOpen = (open) => {
+          tr.setAttribute("aria-expanded", open ? "true" : "false");
+          detail.hidden = !open;
+          if (open) openIds.add(t.id); else openIds.delete(t.id);
+        };
+        tr.addEventListener("click", () => setOpen(tr.getAttribute("aria-expanded") !== "true"));
+        tr.addEventListener("keydown", (ev) => {
+          if (ev.target !== tr) return;
+          if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); tr.click(); }
+        });
+        setOpen(openIds.has(t.id));
         rows.appendChild(tr);
+        rows.appendChild(detail);
       }
     }
 
@@ -178,6 +233,18 @@
         loadTokens();
       }
     });
+
+    // A pinned token's URL, short: "map temperature @ 47.5, -116.5" (the full URL is the cell's tooltip).
+    function scopeSummary(u) {
+      try {
+        const url = new URL(u, window.location.origin);
+        const q = url.searchParams;
+        const parts = url.pathname.split("/").filter(Boolean);
+        const kind = parts[0] === "map" ? "map " + (parts[2] || "") : (parts[0] || "");
+        const at = q.get("lat") && q.get("lon") ? " @ " + q.get("lat") + ", " + q.get("lon") : "";
+        return "only " + kind.trim() + at;
+      } catch (_) { return "only " + u; }
+    }
 
     function escapeHtml(s) {
       return String(s == null ? "" : s).replace(/[&<>"']/g, c => (

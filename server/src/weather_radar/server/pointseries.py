@@ -98,6 +98,20 @@ def point_series(kind, param, lat, lon, dt):
     return result
 
 
+def cached_series(kind, param, lat, lon, dt):
+    """The series ONLY if the cache already holds it (current, or the previous cycle's while a managed entry is
+    being rebuilt), else None. Never computes: what a pinned token's request reads (see scope.py)."""
+    token = _token(kind, param)
+    if token is None:
+        return None
+    return seriescache.get(seriescache.path_for(kind, param, lat, lon, dt), token)
+
+
+def cached_minute_series(kind, param, lat, lon):
+    """minute_series, from the cache only (None when it doesn't hold it)."""
+    return cached_series(str(kind) + MINUTES, param, lat, lon, MINUTE_STEP)
+
+
 def minute_series(kind, param, lat, lon):
     """The graph page's minute series (see api.models.minutes), from the cache when current, else computed (and
     cached): point_series under the kind `<kind>:minutes`, so it is never mistaken for a 60 s point series."""

@@ -326,6 +326,48 @@ def serve(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None):
             .replace(SLOT_THEME, app.script_json(theme if theme in ("light", "dark") else "auto")))
 
 
+def _cached_future(lat, lon, zone):
+    """(zone, future file) of a hot point's cached page: in `zone` if one is kept for it, else in the server's
+    zone (always built for a hot point). (None, None) when there is neither."""
+    d = locationstore.dir_for(lat, lon)
+    for z in (zone, server_zone()):
+        if not valid_zone(z):
+            continue
+        future = locationstore.read_json(locationstore.future_path(d, z))
+        if isinstance(future, dict) and isinstance(future.get("html"), str):
+            return z, future
+    return None, None
+
+
+def serve_cached_only(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None):
+    """serve() for a request that may not cause any building (a pinned token's): the page in `zone` if it is
+    cached, else in the server's zone. Never notes a new zone. None when the point has no cached page."""
+    z, _future = _cached_future(lat, lon, zone)
+    return None if z is None else serve(lat, lon, z, name, tz_param, theme, now)
+
+
+def cached_outlook(lat, lon, zone, now=None):
+    """/api/models/outlook from a hot point's cached page (never computed): its future file's outlook, in `zone`
+    if kept else the server's zone, with "now" from the now cache (see now_for). None when there's no page."""
+    z, future = _cached_future(lat, lon, zone)
+    if z is None or not isinstance(future.get("outlook"), dict):
+        return None
+    now = time.time() if now is None else now
+    out = dict(future["outlook"])
+    view = now_for(lat, lon, z, now, future)
+    if view is not None:
+        out["now"], out["air"] = view["now"], view["air"]
+    return out
+
+
+def cached_now(lat, lon, zone, now=None):
+    """/api/models/now for a hot point from its caches only (see now_for). None when it has none."""
+    z, future = _cached_future(lat, lon, zone)
+    if z is None:
+        return None
+    return now_for(lat, lon, z, time.time() if now is None else now, future)
+
+
 def note_zone(lat, lon, zone):
     """A viewer at a hot point uses `zone`: keep its page for that zone from now on. Does nothing for a point
     that isn't hot, a zone already kept or not a real one."""

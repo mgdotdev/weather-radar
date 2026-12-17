@@ -325,7 +325,12 @@ _DEFAULT_DT = 3600
 @router.get("/map/models/{model}/", response_class=HTMLResponse)
 def map(model: str, width: float = _DEFAULT_WIDTH, height: float = _DEFAULT_HEIGHT,
         lat: float = _DEFAULT_LAT, lon: float = _DEFAULT_LON, dt: int = _DEFAULT_DT,
-        kind: str = None, step: float = None, speed: float = 1.0, render: str = None):
+        kind: str = None, step: float = None, speed: float = 1.0, render: str = None,
+        request: Request = None):
+    # A token pinned to a hot-cache URL (see weather_radar.server.scope) gets the map locked: the page
+    # can't pan, zoom, pick another area or change the pins (the server refuses their data anyway).
+    from weather_radar.server import scope
+    locked = request is not None and scope.request_is_pinned(request)
     # Model names are kebab-case end-to-end (URL, GeoJSON property key, API
     # params), so nothing here needs to convert.
     cfg = _model_config(model, kind=kind, step=step, render=render)
@@ -359,6 +364,7 @@ def map(model: str, width: float = _DEFAULT_WIDTH, height: float = _DEFAULT_HEIG
         "model_options": json.dumps(model_options),
         "current_model": model,
         "render_type": cfg["render_type"],
+        "pinned_token": "true" if locked else "false",
     })
     return html
 
@@ -665,6 +671,18 @@ def location(lat: float, lon: float, name: str = None, tz: str = None, theme: st
     fixture = request is not None and request.query_params.get("fixture") == "1"
     from urllib.parse import unquote
     zone = tz or (unquote(request.cookies.get(TZ_COOKIE) or "") or None if request is not None else None)
+    from weather_radar.server import scope
+    if scope.cache_only(request) and not fixture:
+        # A pinned token: the cached page only (in the viewer's zone if kept, else the server's), never the
+        # uncached page (which computes its forecast) and never a new zone noted (which queues a build).
+        from weather_radar.server import locationcache
+        html = locationcache.serve_cached_only(lat, lon, zone, name, tz, theme)
+        if html is not None:
+            return html
+        return HTMLResponse(status_code=503, headers={"Retry-After": "60"}, content=(
+            "<!DOCTYPE html><meta charset='utf-8'><title>Not ready yet</title>"
+            "<p style='font-family:sans-serif'>This location's page hasn't been built yet. "
+            "Try again in a few minutes.</p>"))
     if zone and not fixture:
         from weather_radar.server import locationcache
         try:

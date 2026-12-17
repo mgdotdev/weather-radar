@@ -49,6 +49,7 @@
         transition: border-color 0.12s;
       }
       #modelSelect:hover { border-color: #9db8dc; }
+      #modelSelect:disabled { opacity: 0.6; cursor: not-allowed; border-color: var(--wr-edge); }
       /* The scale bar, in the same frosted style (a plain box otherwise). */
       .maplibregl-ctrl-scale {
         background: rgba(255, 255, 255, 0.8); color: #333; font-family: var(--wr-font); font-size: 10.5px;
@@ -460,6 +461,10 @@
     let width = {{width}}
     let height = {{height}}
     let dt = {{dt}}
+    // True when the page was opened with an access token pinned to one hot-cache URL: the map is then
+    // LOCKED to that view (no panning or zooming, no new area, no pins added/moved/removed, nothing that
+    // would edit the URL's query). The server refuses the data of anything else anyway (see scope.py).
+    const WR_PINNED = {{pinned_token}}
     let colorRamp = {{contour_color_ramp}}
     // Available models for the in-legend selector, and the current one.
     const modelOptions = {{model_options}}
@@ -669,6 +674,11 @@
       // The basemap credit button is OFF by default (see "Show map credits" in
       // Settings / ?attribution=1, applyAttribution below).
       attributionControl: false,
+      // A pinned token's map doesn't move: every way of panning, zooming, rotating or tilting is off.
+      ...(WR_PINNED ? {
+        dragPan: false, scrollZoom: false, boxZoom: false, dragRotate: false, keyboard: false,
+        doubleClickZoom: false, touchZoomRotate: false, touchPitch: false,
+      } : {}),
     })
 
     // Distance scale bar (top-right; the legend is top-left and the bottom edge
@@ -1417,7 +1427,7 @@
     // locked, the legend/marker/box drag handlers bail out on pointerdown and
     // the grab cursors are suppressed. The pin cursor refresh is handled by
     // refreshPinLockCursors() (assigned once pins exist, inside map load).
-    let layoutLocked =
+    let layoutLocked = WR_PINNED ||
       new URL(window.location.href).searchParams.get("locked") === "1"
     let refreshPinLockCursors = () => {}
     function applyLockLayout() {
@@ -1426,6 +1436,7 @@
       refreshPinLockCursors()
     }
     function setLockLayout(on) {
+      if (WR_PINNED) on = true          // a pinned token's pins and legend stay where they are
       layoutLocked = !!on
       const u = new URL(window.location.href)
       if (layoutLocked) u.searchParams.set("locked", "1")
@@ -1797,6 +1808,7 @@
       }
 
       function addPin(plat, plon, persist = true, name = null, boxOffset = null) {
+        if (WR_PINNED && persist) return    // (pins already in the URL are drawn with persist=false)
         // Idempotent: a pin already at this location (to serialized precision)
         // isn't duplicated. Return the existing pin so callers can still act on
         // it (e.g. pan to it).
@@ -1952,6 +1964,7 @@
         nameEl.addEventListener("click", beginRename)
         const remove = (ev) => {
           ev.stopPropagation()
+          if (WR_PINNED) return
           const i = pins.indexOf(pin)
           if (i >= 0) { marker.remove(); info.remove(); if (pin.line) pin.line.remove(); pins.splice(i, 1); serializePins() }
         }
@@ -2192,6 +2205,7 @@
 
       // Remove every pin (DOM + state) and clear them from the URL.
       function clearPins() {
+        if (WR_PINNED) return
         for (const p of pins) { p.marker.remove(); p.info.remove(); if (p.line) p.line.remove() }
         pins = []
         serializePins()
@@ -2282,6 +2296,7 @@
       const ADDR_DEBOUNCE_MS = 1000
 
       function openAddrSearch() {
+        if (WR_PINNED) return
         addrPanel.style.display = "block"
         addrInput.value = ""
         clearAddrResults()
@@ -2593,6 +2608,7 @@
       let dragStart = null      // {x, y} client px of the drag origin
 
       function enterDrawMode() {
+        if (WR_PINNED) return
         drawing = true
         dragStart = null
         drawHintEl.style.display = "block"
@@ -2608,8 +2624,10 @@
         drawHintEl.style.display = "none"
         drawRectEl.style.display = "none"
         mapContainer.style.cursor = ""
-        map.dragPan.enable()
-        map.doubleClickZoom.enable()
+        if (!WR_PINNED) {
+          map.dragPan.enable()
+          map.doubleClickZoom.enable()
+        }
       }
       function rectFromPoints(a, b) {
         const left = Math.min(a.x, b.x), top = Math.min(a.y, b.y)
@@ -2676,6 +2694,7 @@
       //     the viewport.
       //   • neither ("Capture area") : use the current viewport as-is.
       async function loadArea({ recenter = null, bounds = null } = {}) {
+        if (WR_PINNED) return
         if (bounds) {
           lat = (bounds.south + bounds.north) / 2
           lon = (bounds.west + bounds.east) / 2
@@ -2907,6 +2926,23 @@
         hideMenu()
         loadArea()
       })
+      // A pinned token's menu keeps only the coordinates: every item would edit the URL's query (a new
+      // area, a pin) or open a page for a point the hot cache doesn't have, so each is shown disabled and
+      // a click on it does nothing. (The capturing listener stops the click before the item's own handler.)
+      if (WR_PINNED) {
+        for (const id of ["ctxCenterHere", "ctxCaptureArea", "ctxDrawArea", "ctxDropPin", "ctxDropPinAddr",
+                          "ctxSeeGraph", "ctxLocation", "ctxHotCache"]) {
+          const el = document.getElementById(id)
+          if (!el) continue
+          el.setAttribute("aria-disabled", "true")
+          el.title = "Not available: this link is limited to this view"
+          el.style.opacity = "0.4"
+          el.style.cursor = "not-allowed"
+        }
+        menuEl.addEventListener("click", (e) => {
+          if (e.target.closest("[aria-disabled=true]")) { e.stopPropagation(); e.preventDefault() }
+        }, true)
+      }
       map.on("click", hideMenu)
       map.on("movestart", hideMenu)
       window.addEventListener("keydown", (e) => { if (e.key === "Escape") hideMenu() })
@@ -2915,7 +2951,7 @@
       // native find, which isn't useful on a map). Escape closes it (handled
       // by the input's own keydown). Ignored while already typing in it.
       window.addEventListener("keydown", (e) => {
-        if ((e.ctrlKey || e.metaKey) && (e.key === "f" || e.key === "F")) {
+        if (!WR_PINNED && (e.ctrlKey || e.metaKey) && (e.key === "f" || e.key === "F")) {
           e.preventDefault()
           openAddrSearch()
         }
@@ -4322,6 +4358,7 @@
         return (Number.isInteger(h) ? h : h.toFixed(1)) + "h"
       }
       function setDt(secs) {
+        if (WR_PINNED) return     // a pinned token's map plays the step the hot cache built (no other is computed)
         dt = Math.max(DT_PRESETS[0], Math.min(secs, DT_PRESETS[DT_PRESETS.length - 1]))
         const lbl = document.getElementById("dtLabel")
         if (lbl) lbl.textContent = formatDt(dt)
@@ -4765,6 +4802,16 @@
         btn.addEventListener("pointerdown", (e) => e.stopPropagation())
         btn.addEventListener("click", (e) => { e.stopPropagation(); fn() })
       })
+      if (WR_PINNED) {
+        for (const id of ["dtUp", "dtDown"]) {
+          const btn = document.getElementById(id)
+          if (!btn) continue
+          btn.disabled = true
+          btn.title = "Locked: this link plays the time step it was made with"
+          btn.style.opacity = "0.4"
+          btn.style.cursor = "not-allowed"
+        }
+      }
 
       // Pin / legend size buttons: a click moves one FINE step, Shift+click one
       // COARSE step, and holding the button repeats (so the whole range doesn't
@@ -4863,6 +4910,7 @@
         const cb = document.getElementById("lockLayout")
         if (!cb) return
         cb.checked = layoutLocked
+        if (WR_PINNED) { cb.disabled = true; cb.title = "Locked: this link is limited to this view" }
         applyLockLayout()
         cb.addEventListener("pointerdown", (e) => e.stopPropagation())
         cb.addEventListener("change", (e) => {
@@ -4984,10 +5032,16 @@
         if (opt.value === currentModel) o.selected = true
         sel.appendChild(o)
       }
+      // A pinned token's map keeps the model it was opened with: the dropdown shows it but can't change it.
+      if (WR_PINNED) {
+        sel.disabled = true
+        sel.title = "Locked: this link is limited to this view"
+      }
       // Don't let interacting with the select start a legend drag.
       sel.addEventListener("pointerdown", (e) => e.stopPropagation())
       sel.addEventListener("change", (e) => {
         e.stopPropagation()
+        if (WR_PINNED) return
         const newModel = sel.value
         if (!newModel || newModel === currentModel) return
         // Live switch (no full page reload). switchModel fetches the new

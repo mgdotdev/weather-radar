@@ -100,11 +100,20 @@
       </div>
       <table>
         <thead>
-          <tr><th style="width:170px;">Preview</th><th>URL</th><th style="width:110px;" title="Also keep every model of the legend's dropdown hot for this area">Every model</th><th style="width:90px;">Actions</th></tr>
+          <tr><th style="width:170px;">Preview</th><th>URL</th><th style="width:110px;" title="Also keep every model of the legend's dropdown hot for this area">Every model</th><th style="width:200px;">Actions</th></tr>
         </thead>
         <tbody id="rows"></tbody>
       </table>
       <div class="stats" id="stats"></div>
+      <div id="pinOut" role="status" aria-live="polite" style="display:none; margin-top:12px;">
+        <div class="hint">
+          Link for the pinned token (shown once). It opens only this URL, what its page asks for and the pages
+          of its pins; it stops working if the URL is removed from this list. Revoke it under
+          <a href="/admin/tokens">access tokens</a>.
+        </div>
+        <input id="pinUrl" type="text" readonly aria-label="Link with the pinned token" style="width:100%;" />
+        <button id="pinCopy" type="button" style="margin-top:6px;">Copy</button>
+      </div>
     </div>
 
     <div class="card">
@@ -358,6 +367,13 @@
 
           // Actions.
           const tdAct = document.createElement("td")
+          const pin = document.createElement("button")
+          pin.textContent = "Pin token"
+          pin.title = "Make an access token that opens only this URL (and its pins' pages)"
+          pin.setAttribute("aria-label", "Make a token pinned to " + u)
+          pin.style.marginRight = "6px"
+          pin.addEventListener("click", () => pinToken(u, pin))
+          tdAct.appendChild(pin)
           const btn = document.createElement("button")
           btn.className = "danger"; btn.textContent = "Remove"
           btn.addEventListener("click", () => remove(u))
@@ -421,6 +437,33 @@
         $("addBtn").disabled = false
       }
     }
+
+    // An access token that opens only this watched URL (see scope.py): made here, shown once.
+    async function pinToken(url, btn) {
+      const label = window.prompt("Label for this token (optional):", "")
+      if (label === null) return
+      btn.disabled = true
+      try {
+        const res = await fetch("/api/admin/hotcache/token", {
+          method: "POST", headers: headers(), body: JSON.stringify({ url, label: label.trim() }),
+        })
+        const data = await res.json().catch(() => null)
+        if (!res.ok) throw new Error((data && data.detail) || res.statusText)
+        const link = new URL(data.url, window.location.origin).toString()
+        $("pinUrl").value = link
+        $("pinOut").style.display = "block"
+        $("pinUrl").focus(); $("pinUrl").select()
+        setMsg("Token made. Copy the link below; it is not shown again.", "ok")
+      } catch (e) {
+        setMsg("Could not make the token: " + e.message, "err")
+      } finally {
+        btn.disabled = false
+      }
+    }
+    $("pinCopy").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText($("pinUrl").value); setMsg("Copied.", "ok") }
+      catch (_) { $("pinUrl").select(); setMsg("Press Ctrl+C to copy.", "ok") }
+    })
 
     async function remove(url) {
       try {

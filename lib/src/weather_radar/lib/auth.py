@@ -62,6 +62,10 @@ _LOCALHOSTS = {"127.0.0.1", "::1", "localhost"}
 # page generates/revokes a token).
 _tokens_cache = {"mtime": None, "tokens": []}
 
+# Every token pinned to a hot-cache URL starts with this, so a reverse proxy can tell one from the URL alone
+# (e.g. to rate-limit them; see the README). Not a secret: the random part after it is.
+PINNED_PREFIX = "p_"
+
 
 # --- Token store ------------------------------------------------------------
 
@@ -137,9 +141,36 @@ def verify_access_token(supplied):
     return ok
 
 
+def lookup_access_token(supplied):
+    """The stored, non-expired token entry that `supplied` matches, or None. Like
+    verify_access_token (constant-time, every candidate compared), but returns the
+    entry so the caller can see its SCOPE (see generate_token)."""
+    if not supplied:
+        return None
+    now = time.time()
+    found = None
+    for e in _load_tokens():
+        tok = e.get("token", "")
+        if tok and _not_expired(e, now) and hmac.compare_digest(str(tok), str(supplied)):
+            found = e
+    return found
+
+
+def token_scope(entry):
+    """The hot-cache URL a token is pinned to (see generate_token), or None for a
+    full-access token. An entry that carries a scope in a shape this code doesn't
+    understand is treated as pinned to NOTHING (""), never as full access."""
+    if not entry or entry.get("scope") is None:
+        return None
+    scope = entry["scope"]
+    url = scope.get("hotcache") if isinstance(scope, dict) else None
+    return url if isinstance(url, str) and url else ""
+
+
 def list_tokens():
     """Return token metadata WITHOUT the secret values (for the admin UI):
-    [{label, created, expires, preview}] where preview is the last 4 chars."""
+    [{label, created, expires, preview, scope}] where preview is the last 4 chars
+    and scope is the hot-cache URL a pinned token is limited to (null: full access)."""
     out = []
     now = time.time()
     for e in _load_tokens():
@@ -150,15 +181,25 @@ def list_tokens():
             "expires": e.get("expires"),
             "expired": not _not_expired(e, now),
             "preview": ("…" + tok[-4:]) if len(tok) >= 4 else "",
+            "scope": token_scope(e),
             "id": e.get("id") or (tok[-8:] if tok else ""),
         })
     return out
 
 
-def generate_token(label="", ttl_seconds=None):
+def generate_token(label="", ttl_seconds=None, hotcache_url=None):
     """Create, persist, and RETURN a new access token (the full secret — shown
-    once by the admin UI). `ttl_seconds` optionally sets an expiry."""
+    once by the admin UI). `ttl_seconds` optionally sets an expiry.
+
+    `hotcache_url` PINS the token to one watched hot-cache URL (normalized, as the
+    watch list holds it): the access-control middleware then lets it reach only what
+    that URL has hot (see weather_radar.server.scope), and only while the URL stays
+    on the watch list. Without it the token has full access. A pinned token starts with PINNED_PREFIX."""
     token = secrets.token_urlsafe(32)
+    while not hotcache_url and token.startswith(PINNED_PREFIX):
+        token = secrets.token_urlsafe(32)       # (a full token must never look pinned to a proxy)
+    if hotcache_url:
+        token = PINNED_PREFIX + token
     entry = {
         "token": token,
         "id": secrets.token_hex(4),
@@ -166,19 +207,24 @@ def generate_token(label="", ttl_seconds=None):
         "created": time.time(),
         "expires": (time.time() + float(ttl_seconds)) if ttl_seconds else None,
     }
+    if hotcache_url:
+        entry["scope"] = {"hotcache": hotcache_url}
     tokens = _load_tokens()
     tokens.append(entry)
     _save_tokens(tokens)
     return {"token": token, "id": entry["id"], "label": entry["label"],
-            "created": entry["created"], "expires": entry["expires"]}
+            "created": entry["created"], "expires": entry["expires"],
+            "scope": token_scope(entry)}
 
 
 def newest_token():
     """Return the SECRET of the most-recently-created non-expired token, or
     None if the store is empty. Used by the password login path to hand back an
-    existing token (login never mints/rotates)."""
+    existing token (login never mints/rotates). Pinned tokens are never handed
+    back: they are for one hot-cache URL, not the app."""
     now = time.time()
-    valid = [e for e in _load_tokens() if _not_expired(e, now) and e.get("token")]
+    valid = [e for e in _load_tokens()
+             if _not_expired(e, now) and e.get("token") and token_scope(e) is None]
     if not valid:
         return None
     valid.sort(key=lambda e: e.get("created") or 0, reverse=True)
