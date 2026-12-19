@@ -292,3 +292,41 @@ class TestThroughTheCacheWriter:
         launcher = os.path.join(os.path.dirname(__file__), "..", "..", "server", "src", "weather_radar", "server", "__main__.py")
         src = open(launcher, encoding="utf-8").read()                   # (read, not imported: it needs uvicorn)
         assert "hotcache" not in src and "_hotcache_proc" not in src
+
+
+class TestStreamWhenUnavailable:
+    """The admin page's live feed: a watch list that can't be read (the writer is starting or restarting) is sent as
+    an "unavailable" event, never as a list (the page drew that as "No URLs are being kept hot yet")."""
+
+    def _events(self, monkeypatch, answers, n):
+        pytest.importorskip("fastapi")
+        import time as _t
+        from weather_radar.lib import hotcache
+        from weather_radar.server.api import admin as admin_api
+        monkeypatch.setattr(admin_api, "_authorize", lambda request: None)
+        monkeypatch.setattr(_t, "sleep", lambda s: None)
+        it = iter(answers)
+
+        def listed():
+            a = next(it)
+            if a is None:
+                raise hotcache.HotCacheUnavailable()
+            return a
+        monkeypatch.setattr(hotcache, "list_watched", listed)
+        gen = admin_api.hotcache_stream(None).body_iterator
+        out = []
+        import asyncio
+
+        async def take():
+            async for chunk in gen:
+                text = chunk if isinstance(chunk, str) else chunk.decode()
+                if text.startswith("event:"):
+                    out.append(text.split("\n")[0][len("event: "):])
+                    if len(out) == n:
+                        break
+        asyncio.run(take())
+        return out
+
+    def test_unavailable_then_the_list(self, monkeypatch):
+        ok = {"urls": ["http://h/location/?lat=1&lon=2"], "all_models": []}
+        assert self._events(monkeypatch, [ok, None, ok], 3) == ["watchlist", "unavailable", "watchlist"]

@@ -353,6 +353,16 @@ class _Writer:
         except ValueError as e:
             return json.dumps({"status": "error", "reason": str(e)})
 
+    def prune_nbm(self, keep, cutoff):
+        """Delete the NBM records (GRIB and decoded) of runs that are neither in `keep` ([[day, cc], ...]) nor
+        started at or after `cutoff` (epoch). See nbm.prune."""
+        from . import nbm
+        try:
+            return json.dumps({"status": "ok", "removed": nbm.prune([tuple(k) for k in keep], float(cutoff))})
+        except Exception as e:
+            logger.warning("pruning old NBM runs failed", exc_info=True)
+            return json.dumps({"status": "error", "reason": str(e)})
+
     def drop_location(self, dirpath):
         """Stop keeping a location page hot (remove its files)."""
         from . import locationstore
@@ -361,12 +371,12 @@ class _Writer:
 
 def store_decoded(path, data):
     """Write one decoded forecast frame (lib/decoded.py) and drop the superseded ones, under the rules of the
-    directory it is in: NBM's (lib/nbm.py) or NAQFC's (lib/aqi.py). Only a decoded file in one of those
-    directories is written. Returns "ok" or "error". This is what the writer does for write_decoded_grid, and what
-    a caller with no writer to talk to does itself."""
-    from . import aqi, decoded, nbm
+    directory it is in: NBM's (lib/nbm.py), ECMWF IFS's (lib/ifs.py) or NAQFC's (lib/aqi.py). Only a decoded file
+    in one of those directories is written. Returns "ok" or "error". This is what the writer does for
+    write_decoded_grid, and what a caller with no writer to talk to does itself."""
+    from . import aqi, decoded, ifs, nbm
     real = os.path.realpath(path)
-    for root, module in ((nbm.NBM_DIR, nbm), (aqi.NAQFC_DIR, aqi)):
+    for root, module in ((nbm.NBM_DIR, nbm), (ifs.IFS_DIR, ifs), (aqi.NAQFC_DIR, aqi)):
         if real.startswith(os.path.realpath(root) + os.sep) and real.endswith(decoded.SUFFIX):
             try:
                 return module.save_decoded(real, data)
@@ -400,6 +410,7 @@ def run_writer(ready_event=None):
     _CacheManager.register("add_location_zone", callable=writer.add_location_zone)
     _CacheManager.register("drop_location", callable=writer.drop_location)
     _CacheManager.register("clear_caches", callable=writer.clear_caches)
+    _CacheManager.register("prune_nbm", callable=writer.prune_nbm)
 
     mgr = _CacheManager(
         address=(CACHE_WRITER_HOST, CACHE_WRITER_PORT),
@@ -414,11 +425,18 @@ def run_writer(ready_event=None):
 
 # --- Client side (used by web workers) --------------------------------------
 
-# Client connection state. `_client` is the live connection; `_client_failed`
-# records that connecting failed so we don't retry (and block) on every miss.
+# Client connection state. `_client` is the live connection; `_client_failed` is WHEN connecting last failed
+# (false: it hasn't), so a worker doesn't try again on every call for CONNECT_RETRY_SECONDS after a failure. It is
+# only a short pause: a worker that asked while the writer was still starting (the other workers start alongside the
+# one that spawns it), or across a writer restart, must reach it once it is back. (Remembering the failure for the
+# worker's whole life left that worker without a watch list, a hot cache or pinned tokens.)
 _client = None
 _client_failed = False
 _client_lock = threading.Lock()
+CONNECT_RETRY_SECONDS = float(os.environ.get("WR_WRITER_RETRY_SECONDS", "2"))
+
+# What a call over a connection to a writer that has gone away raises (it exited or was restarted).
+_DEAD_CONNECTION = (EOFError, ConnectionError, OSError)
 
 
 class _CacheClient(BaseManager):
@@ -438,6 +456,7 @@ _CacheClient.register("write_location_file")
 _CacheClient.register("add_location_zone")
 _CacheClient.register("drop_location")
 _CacheClient.register("clear_caches")
+_CacheClient.register("prune_nbm")
 
 class WriterUnavailable(Exception):
     """Raised when the cache-writer process can't be reached, so callers can
@@ -451,19 +470,23 @@ class WriterOutdated(WriterUnavailable):
     writer on its next start (see server/__main__.py)."""
 
 
+def _recently_failed():
+    return bool(_client_failed) and time.monotonic() - float(_client_failed) < CONNECT_RETRY_SECONDS
+
+
 def _get_client():
-    """Connect (once per worker process) to the writer's manager server.
-    Raises WriterUnavailable if it can't connect; the failure is remembered so
-    we don't block retrying on every cache miss."""
+    """Connect (once per worker process, again after a dead connection) to the writer's manager server.
+    Raises WriterUnavailable if it can't connect; the failure is remembered for CONNECT_RETRY_SECONDS so a
+    burst of calls doesn't each try."""
     global _client, _client_failed
     if _client is not None:
         return _client
-    if _client_failed:
+    if _recently_failed():
         raise WriterUnavailable()
     with _client_lock:
         if _client is not None:
             return _client
-        if _client_failed:
+        if _recently_failed():
             raise WriterUnavailable()
         c = _CacheClient(
             address=(CACHE_WRITER_HOST, CACHE_WRITER_PORT),
@@ -472,26 +495,56 @@ def _get_client():
         try:
             c.connect()
         except Exception as e:
-            _client_failed = True
+            _client_failed = time.monotonic()
             raise WriterUnavailable() from e
         _client = c
+        _client_failed = False
         return _client
 
 
+def _drop_client():
+    """Forget the connection to a writer that has gone away, so the next call connects afresh. The manager's
+    proxies keep one connection per thread per address (BaseProxy._address_to_local), each now dead: drop those
+    too."""
+    global _client
+    from multiprocessing.managers import BaseProxy
+    with _client_lock:
+        _client = None
+        BaseProxy._address_to_local.pop((CACHE_WRITER_HOST, CACHE_WRITER_PORT), None)
+
+
 def _invoke(name, *args):
-    """Call a writer operation. A writer that predates the operation fails to create
-    the proxy with a server-side KeyError; report that as WriterOutdated instead of an
-    opaque RemoteError."""
+    """Call a writer operation, returning its result already fetched. A connection to a writer that has gone away
+    (it exited, or restarted: a new one may already be listening) is dropped and the call made once more over a
+    fresh one; WriterUnavailable if that fails too. A writer that predates the operation fails to create the proxy
+    with a server-side KeyError: that is reported as WriterOutdated instead of an opaque RemoteError."""
     from multiprocessing.managers import RemoteError
-    client = _get_client()
-    try:
-        return getattr(client, name)(*args)
-    except RemoteError as e:
-        if f"KeyError: '{name}'" in str(e):
-            raise WriterOutdated(
-                f"the running cache writer is older than this server (no {name!r} operation); "
-                "restart the server") from e
-        raise
+    for attempt in (1, 2):
+        client = _get_client()
+        try:
+            return _Fetched(_value(getattr(client, name)(*args)))
+        except RemoteError as e:
+            if f"KeyError: '{name}'" in str(e):
+                raise WriterOutdated(
+                    f"the running cache writer is older than this server (no {name!r} operation); "
+                    "restart the server") from e
+            raise
+        except _DEAD_CONNECTION as e:
+            _drop_client()
+            if attempt == 2:
+                raise WriterUnavailable() from e
+
+
+class _Fetched:
+    """A result already read from the writer (inside _invoke, where a dead connection is handled); _value
+    returns it as is."""
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def _getvalue(self):
+        return self.value
 
 
 def _value(proxy):
@@ -592,6 +645,13 @@ def add_location_zone(dirpath, zone, create=False):
 
 def drop_location(dirpath):
     return _status("drop_location", dirpath)
+
+
+def prune_nbm(keep, cutoff):
+    """Have the WRITER delete the files of NBM runs no longer used (see nbm.prune). Returns the number of files
+    removed; raises WriterUnavailable if the writer can't be reached."""
+    resp = json.loads(_value(_invoke("prune_nbm", [list(k) for k in keep], float(cutoff))))
+    return int(resp.get("removed", 0)) if resp.get("status") == "ok" else 0
 
 
 def clear_caches(kinds):

@@ -211,3 +211,61 @@ class TestWriterUnavailable:
             cw.ensure_binary("https://example/x", "/tmp/never", force=True)
         with pytest.raises(cw.WriterUnavailable):                              # remembered: no repeated blocking connects
             cw.write_bundle_layer("/tmp/never", b"", 1.0, [])
+
+
+class TestWriterReconnects:
+    """A worker that once couldn't reach the writer (it asked while the writer was still starting, or the writer
+    restarted) must reach it again once it's back: a failure is remembered only briefly, and a dead connection is
+    replaced. (It used to be remembered for the life of the worker, so that worker's hot-cache page showed an empty
+    watch list until a refresh happened to land on another worker.)"""
+
+    def _start(self, cw):
+        ready = multiprocessing.Event()
+        proc = multiprocessing.Process(target=cw.run_writer, args=(ready,), daemon=True)
+        proc.start()
+        assert ready.wait(timeout=10), "writer process never became ready"
+        return proc
+
+    def _stop(self, proc):
+        proc.terminate()
+        proc.join(timeout=5)
+
+    @pytest.fixture
+    def cw(self, monkeypatch, tmp_path):
+        from weather_radar.lib import cachewriter as cw, hotcache
+        monkeypatch.setattr(cw, "CACHE_WRITER_PORT", _free_port())
+        monkeypatch.setattr(cw, "_client", None)
+        monkeypatch.setattr(cw, "_client_failed", False)
+        monkeypatch.setattr(cw, "CONNECT_RETRY_SECONDS", 0.2)
+        monkeypatch.setattr(hotcache, "WATCHLIST_PATH", str(tmp_path / "watch.json"))
+        return cw
+
+    def test_a_writer_that_starts_late_is_reached(self, cw):
+        import time
+        with pytest.raises(cw.WriterUnavailable):
+            cw.list_watched()                                   # (no writer yet)
+        with pytest.raises(cw.WriterUnavailable):
+            cw.list_watched()                                   # (within the retry window: not tried again)
+        proc = self._start(cw)
+        try:
+            time.sleep(0.3)
+            assert cw.list_watched() == {"urls": [], "all_models": []}
+        finally:
+            self._stop(proc)
+
+    def test_a_restarted_writer_is_reached(self, cw, tmp_path):
+        import time
+        proc = self._start(cw)
+        try:
+            assert cw.watch("http://h/map/models/temperature/?lat=47&lon=-116")["ok"] is True
+            assert len(cw.list_watched()["urls"]) == 1
+        finally:
+            self._stop(proc)
+        proc = self._start(cw)                                  # (same port; it reloads the persisted list)
+        try:
+            from weather_radar.lib import hotcache
+            assert len(cw.list_watched()["urls"]) == 1          # (the dead connection is replaced)
+        finally:
+            self._stop(proc)
+        with pytest.raises(cw.WriterUnavailable):
+            cw.list_watched()                                   # (gone: unavailable, not a stray EOFError)

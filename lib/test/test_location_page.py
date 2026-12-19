@@ -60,7 +60,7 @@ def test_one_attribute_failing_or_empty_is_left_out_and_does_not_take_the_rest_d
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(pointseries, "outlook_series",
-                        lambda lat, lon: {"temperature": [(t, 50.0) for t in range(1_800_000_000, 1_800_000_000 + 40 * 3600, 3600)]})
+                        lambda lat, lon, source=None: {"temperature": [(t, 50.0) for t in range(1_800_000_000, 1_800_000_000 + 40 * 3600, 3600)]})
     app = FastAPI()
     app.include_router(models_mod.router, prefix="/api")
     return TestClient(app)
@@ -78,7 +78,7 @@ def test_the_endpoint_returns_the_outlook_and_names_what_is_missing(client, monk
 
 
 def test_the_endpoint_with_no_data_is_an_empty_outlook_not_an_error(monkeypatch):
-    monkeypatch.setattr(pointseries, "outlook_series", lambda lat, lon: {})
+    monkeypatch.setattr(pointseries, "outlook_series", lambda lat, lon, source=None: {})
     app = FastAPI()
     app.include_router(models_mod.router, prefix="/api")
     r = TestClient(app).get("/api/models/outlook", params={"lat": 10, "lon": 10})

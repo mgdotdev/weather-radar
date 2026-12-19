@@ -26,7 +26,7 @@ def store(monkeypatch, tmp_path):
         monkeypatch.setattr(cachewriter, name, unavailable)
     monkeypatch.setenv("WR_LOCATION_DEFAULT_TZ", ZONE)          # (the server's zone, for these tests)
     tokens = {"value": 1.0}
-    monkeypatch.setattr(pointseries, "_token", lambda kind, attr: tokens["value"])
+    monkeypatch.setattr(pointseries, "_token", lambda kind, attr, source=None: tokens["value"])
     built = []
 
     def series_for(lat, lon):

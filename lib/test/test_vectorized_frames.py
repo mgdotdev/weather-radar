@@ -32,14 +32,14 @@ def env(tmp_path, monkeypatch):
     import weather_radar.server.bundle as b
     import weather_radar.server.api.models as m
     monkeypatch.setattr(b, "BUNDLE_DIR", str(tmp_path))
-    monkeypatch.setattr(b, "_source_token", lambda model, kind: 700.0)
+    monkeypatch.setattr(b, "_source_token", lambda model, kind, source=None: 700.0)
     monkeypatch.setattr(m, "_gzip_stream", lambda gen: gen)
     monkeypatch.setattr(b, "save_request_layer", lambda *a, **k: False)
 
     models = _models()
 
     class Ens:
-        def __init__(self, area, model): pass
+        def __init__(self, area, model, source=None): pass
         def iter_points(self): return iter(models)
         def value_range(self):
             from datetime import datetime, timezone
@@ -119,7 +119,7 @@ def test_models_it_cannot_vectorize_still_use_the_loop(env, monkeypatch):
         def predict_epoch(self, e): calls.append(e); return 40.0 + self.i
 
     class Ens:
-        def __init__(self, area, model): pass
+        def __init__(self, area, model, source=None): pass
         def iter_points(self): return iter([P(0), P(1), P(2)])
     monkeypatch.setattr(m, "ENSEMBLE_KINDS", lambda: {"observation": Ens})
     epochs = [T0 + 3600, T0 + 7200]

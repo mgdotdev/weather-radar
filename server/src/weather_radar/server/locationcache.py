@@ -132,10 +132,11 @@ def _watched_urls():
 
 # --- Signatures: when to rebuild -----------------------------------------------------------------------------
 
-def _data_sig():
-    """The data versions of every source the page reads (a new cycle anywhere changes it)."""
+def _data_sig(source=None):
+    """The data versions of every source the page reads (a new cycle anywhere changes it), in forecast source
+    `source` (None: the default one)."""
     from weather_radar.server import pointseries
-    return [pointseries._token(kind, attr) for kind, attr in pointseries.OUTLOOK_SOURCES.values()]
+    return [pointseries._token(kind, attr, source) for kind, attr in pointseries.OUTLOOK_SOURCES.values()]
 
 
 def _template_mtime():
@@ -155,50 +156,63 @@ def _future_sig(zone, now, data_sig):
 
 # --- The future files ----------------------------------------------------------------------------------------
 
-def build_future(lat, lon, zone, series, now, sig):
+def build_future(lat, lon, zone, series, now, sig, source=None):
     """One zone's future file (as a dict): the page with the forecast embedded and slots for what each request
     fills in, and the hourly series "now" falls back to."""
     from weather_radar.lib import outlook
     from weather_radar.server import app, pointseries
     out = outlook.build(series, lat, lon, now, zone)
     embedded = '{"outlook":%s,"now":%s}' % (app.script_json(out), SLOT_NOW)
-    html = app.location_page(lat, lon, SLOT_NAME, SLOT_TZ, SLOT_THEME, embedded, ssr=SLOTS_SSR)
+    html = app.location_page(lat, lon, SLOT_NAME, SLOT_TZ, SLOT_THEME, embedded, ssr=SLOTS_SSR, source=source)
     keep = now - KEEP_PAST_SEC
     hourly = {k: [[t, v] for t, v in pts if t >= keep] for k, pts in series.items() if k in pointseries.OUTLOOK_SOURCES}
     return {"sig": sig, "built": int(now), "zone": zone, "html": html, "series": hourly, "outlook": out,
             "present": sorted(k for k, pts in series.items() if pts and k in pointseries.OUTLOOK_SOURCES)}
 
 
-def refresh_future(points, now=None, series_for=None):
-    """Make sure every hot point's future files are current (see the module docstring), and stop keeping points
-    that are no longer hot. Returns {"built": n, "fresh": n, "dropped": n}."""
+def _source_names(sources=None):
+    """The forecast sources a hot point is kept for (None: every one the hot cache keeps: the active one, and with
+    the admin's "keep all sources hot" every other)."""
+    from weather_radar.lib import source as forecast_sources
+    return list(sources) if sources is not None else forecast_sources.hot_names()
+
+
+def refresh_future(points, now=None, series_for=None, sources=None, keep=None):
+    """Make sure every hot point's future files are current (see the module docstring), in each forecast source of
+    `sources`, and stop keeping points that are no longer hot. A point's files in a source of `keep` (default:
+    `sources`) are kept even when this call doesn't build that source. Returns {"built": n, "fresh": n,
+    "dropped": n}."""
     from weather_radar.server import pointseries
     now = time.time() if now is None else now
-    series_for = series_for or pointseries.outlook_series
     counts = {"built": 0, "fresh": 0, "dropped": 0}
-    data_sig = _data_sig()
-    wanted = set()
-    for (lat, lon), url_zones in points.items():
-        d = locationstore.dir_for(lat, lon)
-        wanted.add(os.path.realpath(d))
-        locationstore.keep_zone(d, None, create=True)
-        for z in sorted(url_zones | {server_zone()}):
-            locationstore.keep_zone(d, z, create=True)
-        series = None
-        for zone in locationstore.zones(d):
-            path = locationstore.future_path(d, zone)
-            sig = _future_sig(zone, now, data_sig)
-            cur = locationstore.read_json(path)
-            if cur is not None and cur.get("sig") == sig:
-                counts["fresh"] += 1
-                continue
-            try:
-                if series is None:
-                    series = series_for(lat, lon)
-                locationstore.write(path, json.dumps(build_future(lat, lon, zone, series, now, sig)))
-                counts["built"] += 1
-            except Exception:
-                logger.warning("location page build failed for %s,%s (%s)", lat, lon, zone, exc_info=True)
+    built = _source_names(sources)
+    wanted = {os.path.realpath(locationstore.dir_for(lat, lon, source=name))
+              for name in (list(keep) if keep is not None else built) for (lat, lon) in points}
+    for name in built:
+        fetch = series_for or (lambda la, lo, name=name: pointseries.outlook_series(la, lo, source=name))
+        data_sig = _data_sig(name)
+        for (lat, lon), url_zones in points.items():
+            d = locationstore.dir_for(lat, lon, source=name)
+            wanted.add(os.path.realpath(d))
+            locationstore.keep_zone(d, None, create=True)
+            for z in sorted(url_zones | {server_zone()}):
+                locationstore.keep_zone(d, z, create=True)
+            series = None
+            for zone in locationstore.zones(d):
+                path = locationstore.future_path(d, zone)
+                sig = _future_sig(zone, now, data_sig)
+                cur = locationstore.read_json(path)
+                if cur is not None and cur.get("sig") == sig:
+                    counts["fresh"] += 1
+                    continue
+                try:
+                    if series is None:
+                        series = fetch(lat, lon)
+                    locationstore.write(path, json.dumps(build_future(lat, lon, zone, series, now, sig, name)))
+                    counts["built"] += 1
+                except Exception:
+                    logger.warning("location page build failed for %s,%s (%s, %s)", lat, lon, zone, name,
+                                   exc_info=True)
     for d in locationstore.hot_dirs():
         if os.path.realpath(d) not in wanted:
             locationstore.forget(d)
@@ -222,30 +236,31 @@ def _covers(entry, now):
     return isinstance(entry, dict) and entry.get("lo", math.inf) <= lo and entry.get("hi", -math.inf) >= hi
 
 
-def refresh_now(points, now=None, samples_for=None):
-    """Refresh each hot point's now cache when it won't cover the NEXT hour, or a source has new data. Returns the
-    number refreshed."""
+def refresh_now(points, now=None, samples_for=None, sources=None):
+    """Refresh each hot point's now cache (in each forecast source) when it won't cover the NEXT hour, or a data
+    source has new data. Returns the number refreshed."""
     from weather_radar.server import pointnow
     now = time.time() if now is None else now
-    samples_for = samples_for or (lambda lat, lon, when, hours:
-                                  pointnow.now_samples(lat, lon, when, hours=hours, current_only=True))
-    data_sig = _data_sig()
     done = 0
-    for lat, lon in points:
-        d = locationstore.dir_for(lat, lon)
-        cur = locationstore.read_json(locationstore.now_path(d))
-        if cur is not None and cur.get("sig") == data_sig and _covers(cur, now) and _covers(cur, now + 3600):
-            continue
-        try:
-            locationstore.keep_zone(d, None, create=True)
-            lo, hi = now_cover(now)
-            series, present, how = samples_for(lat, lon, now, (lo, hi))
-            locationstore.write(locationstore.now_path(d), json.dumps(
-                {"lo": lo, "hi": hi, "sig": data_sig, "built": int(now), "series": series,
-                 "present": sorted(present), "sources": how}))
-            done += 1
-        except Exception:
-            logger.warning("location now refresh failed for %s,%s", lat, lon, exc_info=True)
+    for name in _source_names(sources):
+        samples = samples_for or (lambda lat, lon, when, hours, name=name:
+                                  pointnow.now_samples(lat, lon, when, hours=hours, current_only=True, source=name))
+        data_sig = _data_sig(name)
+        for lat, lon in points:
+            d = locationstore.dir_for(lat, lon, source=name)
+            cur = locationstore.read_json(locationstore.now_path(d))
+            if cur is not None and cur.get("sig") == data_sig and _covers(cur, now) and _covers(cur, now + 3600):
+                continue
+            try:
+                locationstore.keep_zone(d, None, create=True)
+                lo, hi = now_cover(now)
+                series, present, how = samples(lat, lon, now, (lo, hi))
+                locationstore.write(locationstore.now_path(d), json.dumps(
+                    {"lo": lo, "hi": hi, "sig": data_sig, "built": int(now), "series": series,
+                     "present": sorted(present), "sources": how}))
+                done += 1
+            except Exception:
+                logger.warning("location now refresh failed for %s,%s (%s)", lat, lon, name, exc_info=True)
     return done
 
 
@@ -274,11 +289,11 @@ def start_now_loop():
 
 # --- Serving ----------------------------------------------------------------------------------------------
 
-def now_for(lat, lon, zone, now, future=None):
+def now_for(lat, lon, zone, now, future=None, source=None):
     """The "now" view (outlook.build_now's) for a hot point: from the now cache when it covers this moment, else
     interpolated from the future file's hourly series. None when the point has neither."""
     from weather_radar.lib import outlook
-    d = locationstore.dir_for(lat, lon)
+    d = locationstore.dir_for(lat, lon, source=source)
     src, origin = locationstore.read_json(locationstore.now_path(d)), "now-cache"
     if not _covers(src, now):
         src = future if future is not None else locationstore.read_json(locationstore.future_path(d, zone))
@@ -292,18 +307,18 @@ def now_for(lat, lon, zone, now, future=None):
     return out
 
 
-def serve(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None):
+def serve(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None, source=None):
     """The cached page for a hot point in `zone`, "now" and the request's own bits filled in; None when there
     isn't one (the caller serves the uncached page)."""
     from weather_radar.server import app
     if not valid_zone(zone):
         return None
-    d = locationstore.dir_for(lat, lon)
+    d = locationstore.dir_for(lat, lon, source=source)
     future = locationstore.read_json(locationstore.future_path(d, zone))
     if not isinstance(future, dict) or not isinstance(future.get("html"), str):
         return None
     now = time.time() if now is None else now
-    view = now_for(lat, lon, zone, now, future)
+    view = now_for(lat, lon, zone, now, future, source)
     html_out = future["html"]
     if isinstance(future.get("outlook"), dict):
         # The page's top, rendered as the page would draw it now (see locationssr), so it's in the first paint.
@@ -326,10 +341,10 @@ def serve(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None):
             .replace(SLOT_THEME, app.script_json(theme if theme in ("light", "dark") else "auto")))
 
 
-def _cached_future(lat, lon, zone):
+def _cached_future(lat, lon, zone, source=None):
     """(zone, future file) of a hot point's cached page: in `zone` if one is kept for it, else in the server's
     zone (always built for a hot point). (None, None) when there is neither."""
-    d = locationstore.dir_for(lat, lon)
+    d = locationstore.dir_for(lat, lon, source=source)
     for z in (zone, server_zone()):
         if not valid_zone(z):
             continue
@@ -339,41 +354,41 @@ def _cached_future(lat, lon, zone):
     return None, None
 
 
-def serve_cached_only(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None):
+def serve_cached_only(lat, lon, zone, name=None, tz_param=None, theme="auto", now=None, source=None):
     """serve() for a request that may not cause any building (a pinned token's): the page in `zone` if it is
     cached, else in the server's zone. Never notes a new zone. None when the point has no cached page."""
-    z, _future = _cached_future(lat, lon, zone)
-    return None if z is None else serve(lat, lon, z, name, tz_param, theme, now)
+    z, _future = _cached_future(lat, lon, zone, source)
+    return None if z is None else serve(lat, lon, z, name, tz_param, theme, now, source)
 
 
-def cached_outlook(lat, lon, zone, now=None):
+def cached_outlook(lat, lon, zone, now=None, source=None):
     """/api/models/outlook from a hot point's cached page (never computed): its future file's outlook, in `zone`
     if kept else the server's zone, with "now" from the now cache (see now_for). None when there's no page."""
-    z, future = _cached_future(lat, lon, zone)
+    z, future = _cached_future(lat, lon, zone, source)
     if z is None or not isinstance(future.get("outlook"), dict):
         return None
     now = time.time() if now is None else now
     out = dict(future["outlook"])
-    view = now_for(lat, lon, z, now, future)
+    view = now_for(lat, lon, z, now, future, source)
     if view is not None:
         out["now"], out["air"] = view["now"], view["air"]
     return out
 
 
-def cached_now(lat, lon, zone, now=None):
+def cached_now(lat, lon, zone, now=None, source=None):
     """/api/models/now for a hot point from its caches only (see now_for). None when it has none."""
-    z, future = _cached_future(lat, lon, zone)
+    z, future = _cached_future(lat, lon, zone, source)
     if z is None:
         return None
-    return now_for(lat, lon, z, time.time() if now is None else now, future)
+    return now_for(lat, lon, z, time.time() if now is None else now, future, source)
 
 
-def note_zone(lat, lon, zone):
+def note_zone(lat, lon, zone, source=None):
     """A viewer at a hot point uses `zone`: keep its page for that zone from now on. Does nothing for a point
     that isn't hot, a zone already kept or not a real one."""
     if not valid_zone(zone):
         return
-    d = locationstore.dir_for(lat, lon)
+    d = locationstore.dir_for(lat, lon, source=source)
     if locationstore.is_hot(d) and zone not in locationstore.zones(d):
         try:
             locationstore.keep_zone(d, zone)

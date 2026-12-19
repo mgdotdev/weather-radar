@@ -6,6 +6,7 @@ import os
 import time
 import zlib
 
+from weather_radar.lib import source as forecast_sources
 from weather_radar.lib.models import ensemble_kinds
 from weather_radar.lib.area import MapCoordinate, CoordinateArea
 from weather_radar.lib.models.utils import BoundsError
@@ -63,6 +64,12 @@ def ENSEMBLE_KINDS():
     return ensemble_kinds()
 
 
+def _active_source():
+    """The forecast source this request uses: the app's active one (the admin setting, see lib/source.py), read once
+    per request so everything it computes comes from the same source."""
+    return forecast_sources.active_name()
+
+
 def ensemble_class_for(kind):
     """The ensemble class for a public `kind`; an unknown kind means accumulation."""
     kinds = ENSEMBLE_KINDS()
@@ -83,10 +90,11 @@ def models(model: str, param: str, lat: float, lon: float, dt: int = 0, request:
     Answered from the point-series cache when it holds this data (a file read — no
     grid parse), else computed and cached for the next request."""
     from weather_radar.server.pointseries import point_series, cached_series
+    source = _active_source()
     if _cache_only(request):                     # (a pinned token: only what's computed; see server/scope.py)
-        hit = cached_series(model, param, lat, lon, dt)
+        hit = cached_series(model, param, lat, lon, dt, source)
         return hit if hit is not None else _not_computed()
-    return point_series(model, param, lat, lon, dt)
+    return point_series(model, param, lat, lon, dt, source)
 
 
 @router.get("/{model}/params/{param}/minutes", response_class=JSONResponse)
@@ -96,17 +104,18 @@ def minutes(model: str, param: str, lat: float, lon: float, request: Request = N
     same blend of the nearest points as /{model}/params/{param} (see _minute_series), compact because a minute
     series is ~16,000 values. Cached and pre-warmed like it."""
     from weather_radar.server.pointseries import minute_series, cached_minute_series
+    source = _active_source()
     if _cache_only(request):
-        hit = cached_minute_series(model, param, lat, lon)
+        hit = cached_minute_series(model, param, lat, lon, source)
         return hit if hit is not None else _not_computed()
-    return minute_series(model, param, lat, lon)
+    return minute_series(model, param, lat, lon, source)
 
 
 MINUTE_STEP = 60
 MINUTE_DECIMALS = 2
 
 
-def _minute_series(kind, param, lat, lon):
+def _minute_series(kind, param, lat, lon, source=None):
     """The minute series (see `minutes`): the point's blend of the nearest fitted points, evaluated at every minute
     in ONE vectorized pass per point (a Python loop over 16,000 minutes x 12 points would take seconds). The blend
     is _blended_point_series's (NBM) or _aqi_point_series's (air quality): same points, weights and clamps."""
@@ -132,7 +141,7 @@ def _minute_series(kind, param, lat, lon):
             wsum += w
         val = num / wsum
     else:
-        ensemble = ensemble_class_for(kind)(area, param)
+        ensemble = ensemble_class_for(kind)(area, param, forecast_sources.get(source))
         try:
             models = list(ensemble.iter_points())
         except Exception:
@@ -167,12 +176,12 @@ _IDW_K = 12
 _IDW_EPS = 0.015 * 0.015
 
 
-def _point_series(kind, param, lat, lon, dt):
+def _point_series(kind, param, lat, lon, dt, source=None):
     """Compute the graph series for one point from whichever gridded source
     backs `kind`: the NAQFC air-quality grid for "aqi", else the NBM GRIB."""
     if kind == "aqi":
         return _aqi_point_series(param, lat, lon, dt)
-    return _nbm_point_series(kind, param, lat, lon, dt)
+    return _nbm_point_series(kind, param, lat, lon, dt, source)
 
 
 def _aqi_point_series(pollutant, lat, lon, dt):
@@ -214,13 +223,13 @@ def _aqi_point_series(pollutant, lat, lon, dt):
     return {"type": "FeatureCollection", "features": features}
 
 
-def _nbm_point_series(kind, param, lat, lon, dt):
-    """Compute the graph series for one point from the NBM GRIB: the
-    single-point FeatureCollection the graph and forecast pages plot."""
+def _nbm_point_series(kind, param, lat, lon, dt, source=None):
+    """Compute the graph series for one point from a forecast source's GRIB (the NBM unless `source` names
+    another): the single-point FeatureCollection the graph and forecast pages plot."""
     coord = MapCoordinate(lat, lon)
     ensemble_class = ensemble_class_for(kind)
     area = CoordinateArea(coord, 1, 1)
-    ensemble = ensemble_class(area, param)
+    ensemble = ensemble_class(area, param, forecast_sources.get(source))
     return _blended_point_series(ensemble, coord, param, dt)
 
 
@@ -308,19 +317,20 @@ def outlook(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-
     quick. Attributes the sources have nothing for are listed in meta.missing."""
     from weather_radar.lib import outlook as _outlook
     from weather_radar.server.pointseries import outlook_series
+    source = _active_source()
     if _cache_only(request):
         # A pinned token: the hot point's cached page's outlook, "now" from its now cache; never a build, and
         # never a new zone noted (that would queue one).
         from weather_radar.server import locationcache
-        out = locationcache.cached_outlook(lat, lon, tz)
+        out = locationcache.cached_outlook(lat, lon, tz, source=source)
         return out if out is not None else _not_computed()
     if tz:
         try:                                     # (a hot point's page is kept for each zone its viewers use)
             from weather_radar.server import locationcache
-            locationcache.note_zone(lat, lon, tz)
+            locationcache.note_zone(lat, lon, tz, source)
         except Exception:
             logger.warning("could not note the zone of an outlook request", exc_info=True)
-    return _outlook.build(outlook_series(lat, lon), lat, lon, time.time(), tz)
+    return _outlook.build(outlook_series(lat, lon, source=source), lat, lon, time.time(), tz)
 
 
 @router.get("/now", response_class=JSONResponse)
@@ -331,11 +341,12 @@ def now(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-180,
     weather_radar.server.pointnow, which also says how close "the same" is). meta.sources says where each
     attribute came from: the point-series cache, the grid already in memory, or how many records were read."""
     from weather_radar.server.pointnow import now_view
+    source = _active_source()
     if _cache_only(request):
         from weather_radar.server import locationcache
-        out = locationcache.cached_now(lat, lon, tz)
+        out = locationcache.cached_now(lat, lon, tz, source=source)
         return out if out is not None else _not_computed()
-    return now_view(lat, lon, time.time(), tz)
+    return now_view(lat, lon, time.time(), tz, source)
 
 
 # --- Point summary (/api/models/point) --------------------------------------
@@ -362,7 +373,7 @@ _POINT_ATTRIBUTES = {
 }
 
 
-def _point_sampler(kind, param, coord):
+def _point_sampler(kind, param, coord, source=None):
     """Return (sample_fn, uom, start_dt, end_dt) for one (kind, param) at
     `coord`, or None if there is no data for it.
 
@@ -373,7 +384,7 @@ def _point_sampler(kind, param, coord):
     """
     ensemble_class = ensemble_class_for(kind)
     area = CoordinateArea(coord, 1, 1)
-    ensemble = ensemble_class(area, param)
+    ensemble = ensemble_class(area, param, forecast_sources.get(source))
     try:
         models = list(ensemble.iter_points())
     except Exception:
@@ -445,8 +456,11 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
     """
     from datetime import datetime, timedelta
 
+    source = _active_source()
     coord = MapCoordinate(lat, lon)
-    now = datetime.now()
+    # Timezone-AWARE: the samplers' forecast bounds are aware (see NBMPointModel.model), and comparing them with a
+    # naive time raises, which made every value null.
+    now = datetime.now().astimezone()
 
     # Resolve the requested attribute subset (default: all), preserving a
     # stable key order. Unknown keys are ignored.
@@ -464,7 +478,7 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
     win_start = win_end = None
     for key in keys:
         kind, param = _POINT_ATTRIBUTES[key]
-        got = _point_sampler(kind, param, coord)
+        got = _point_sampler(kind, param, coord, source)
         if got is None:
             samplers[key] = None
             continue
@@ -508,7 +522,7 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
         "meta": {
             "lat": lat,
             "lon": lon,
-            "source": "nbm",
+            "source": source,
             "generated": now.astimezone().isoformat(),
             "window": {
                 "start": win_start.astimezone().isoformat() if win_start else None,
@@ -522,7 +536,8 @@ def point(lat: float, lon: float, hours: int = 0, step: int = 3600,
 
 @router.get("/prefetch/stream")
 def prefetch_stream(lat: float, lon: float, width: float=1, height: float=1,
-                    model: str=None, dt: int=0, kind: str="accumulation", request: Request = None):
+                    model: str=None, dt: int=0, kind: str="accumulation",
+                    request: Request = None):
     """Stream prefetch progress as NDJSON (one JSON object per line) while the
     layer's forecast grid is loaded. Each line is
     {"phase": "data", "done": N, "total": M} so the client can show progress.
@@ -535,11 +550,12 @@ def prefetch_stream(lat: float, lon: float, width: float=1, height: float=1,
     and streams the precomputed frames. This is what makes a watched url jump
     straight to animation (no fetch, no range round-trip)."""
 
+    source = _active_source()
     if _cache_only(request):
         # A pinned token: the bundle's range, or nothing (no grid is loaded for it).
         try:
             from weather_radar.server.bundle import read_bundle_range
-            rng = read_bundle_range(model, lat, lon, width, height, kind) if model is not None else None
+            rng = read_bundle_range(model, lat, lon, width, height, kind, source) if model is not None else None
         except Exception:
             rng = None
         if rng is None:
@@ -553,7 +569,7 @@ def prefetch_stream(lat: float, lon: float, width: float=1, height: float=1,
         # Watched-url fast path: a matching bundle means nothing to load.
         try:
             from weather_radar.server.bundle import read_bundle_range
-            rng = read_bundle_range(model, lat, lon, width, height, kind)
+            rng = read_bundle_range(model, lat, lon, width, height, kind, source)
             if rng is not None:
                 yield json.dumps({"phase": "bundle", "range": rng}) + "\n"
                 return
@@ -564,9 +580,7 @@ def prefetch_stream(lat: float, lon: float, width: float=1, height: float=1,
         # cached here, so the subsequent /type/range + series stream are fast.
         # Reported as one phase so the client's progress label still advances.
         try:
-            from weather_radar.lib import nbm
-            for element in nbm.VECTORS.get(model, (model,)):   # (a vector layer is its components)
-                nbm._grid_for(element)  # download (writer) + parse + cache
+            forecast_sources.get(source).prefetch(model)       # download (writer) + parse + cache
         except Exception:
             pass
         yield json.dumps({"phase": "data", "done": 1, "total": 1}) + "\n"
@@ -721,18 +735,19 @@ def ensemble_range(
     lifecycle for the area, plus the forecast time window (start/end), so the
     client can fix its color scale and loop the animation over the valid
     range. Fast once the area is cached (call /prefetch first)."""
+    source = _active_source()
     if _cache_only(request):
         # A pinned token: the bundle's stored range (with its extent), never a fit.
         try:
             from weather_radar.server.bundle import read_bundle_range
-            rng = read_bundle_range(model, lat, lon, width, height, kind)
+            rng = read_bundle_range(model, lat, lon, width, height, kind, source)
         except Exception:
             rng = None
         return rng if rng is not None else _not_computed()
     coord = MapCoordinate(lat, lon)
     area = CoordinateArea(coord, width, height)
     ensemble_class = ensemble_class_for(kind)
-    ensemble = ensemble_class(area, model)
+    ensemble = ensemble_class(area, model, forecast_sources.get(source))
     result = ensemble.value_range() or {
         "min": None, "max": None, "uom": None, "start": None, "end": None
     }
@@ -792,13 +807,13 @@ def _field_extent(ensemble, area):
     }
 
 
-def _bundle_only_stream(model, lat, lon, width, height, kind, epochs):
+def _bundle_only_stream(model, lat, lon, width, height, kind, epochs, source=None):
     """A series/AQI stream served from the bundle ONLY (a pinned token's request; see server/scope.py): the
     requested frames the bundle holds, and none of the rest (the client marks those empty). 503 when it holds
     none of them, so nothing is ever fitted or computed for the request."""
     try:
         from weather_radar.server.bundle import open_bundle_feed
-        feed = open_bundle_feed(model, lat, lon, width, height, kind, epochs) if epochs else None
+        feed = open_bundle_feed(model, lat, lon, width, height, kind, epochs, source) if epochs else None
     except Exception:
         logger.warning("bundle read failed for a cache-only stream", exc_info=True)
         feed = None
@@ -864,13 +879,14 @@ def ensemble_series_stream(
     bundle.save_request_layer) and cached by the browser."""
     from datetime import datetime
 
+    source = _active_source()
     epochs = _frame_times(start, end, dt, times)
     if _cache_only(request):
-        return _bundle_only_stream(model, lat, lon, width, height, kind, epochs)
+        return _bundle_only_stream(model, lat, lon, width, height, kind, epochs, source)
     coord = MapCoordinate(lat, lon)
     area = CoordinateArea(coord, width, height)
     ensemble_class = ensemble_class_for(kind)
-    ensemble = ensemble_class(area, model)
+    ensemble = ensemble_class(area, model, forecast_sources.get(source))
 
     def generate():
         if not epochs:
@@ -902,7 +918,7 @@ def ensemble_series_stream(
         feed = None
         try:
             from weather_radar.server.bundle import open_bundle_feed
-            feed = open_bundle_feed(model, lat, lon, width, height, kind, epochs)
+            feed = open_bundle_feed(model, lat, lon, width, height, kind, epochs, source)
         except Exception:
             feed = None   # bundle error: compute the full request live
         if feed is not None:
@@ -980,7 +996,7 @@ def ensemble_series_stream(
         new_items = []
         try:
             from weather_radar.server.bundle import _source_token
-            layer_token = _source_token(model, kind)
+            layer_token = _source_token(model, kind, source)
         except Exception:
             layer_token = None
         for epoch in remaining:
@@ -1013,7 +1029,7 @@ def ensemble_series_stream(
             try:
                 from weather_radar.server.bundle import save_request_layer
                 save_request_layer(model, lat, lon, width, height, kind,
-                                   uom, coords, new_items, layer_token)
+                                   uom, coords, new_items, layer_token, source=source)
             except Exception:
                 logger.warning("bundle layer save skipped", exc_info=True)
 

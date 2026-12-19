@@ -76,8 +76,10 @@ class TestBundlesAndGraphs:
         assert bundle._source_token("wind", "vector") == bundle._source_token("wind-u", "observation") is not None
 
     def test_a_pins_graph_on_the_wind_layer_is_a_graph_of_the_speed(self):
+        # (each pin warms the minute series its graph button opens, and the hourly one: both of the wind SPEED)
         targets = pointseries.targets_for_url(self.URL)
-        assert targets and {(k, a) for k, a, *_ in targets} == {("observation", "wind-speed")}
+        assert targets and {(k, a) for k, a, *_ in targets} == {
+            ("observation" + pointseries.MINUTES, "wind-speed"), ("observation", "wind-speed")}
 
 
 class TestSampleData:

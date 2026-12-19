@@ -27,11 +27,12 @@ MAP_URL = ("https://weather.vancleave.io/map/models/snowfall-amount/"
 def ps(tmp_path, monkeypatch):
     import weather_radar.server.pointseries as ps
     monkeypatch.setattr(sc, "SERIES_ROOT", str(tmp_path))
+    monkeypatch.setenv("WR_FORECAST_SOURCES", "nbm")      # (the NBM's series; every source's: test_forecast_source)
     sc._READ_CACHE.clear()
     state = {"token": 100.0, "computes": []}
-    monkeypatch.setattr(ps, "_token", lambda kind, param: state["token"])
+    monkeypatch.setattr(ps, "_token", lambda kind, param, source=None: state["token"])
 
-    def compute(kind, param, lat, lon, dt):
+    def compute(kind, param, lat, lon, dt, source=None):
         state["computes"].append((kind, param, round(lat, 4), round(lon, 4), dt))
         return RESULT
     monkeypatch.setattr(ps, "_compute", compute)
@@ -173,7 +174,7 @@ class TestWarm:
 
     def test_one_failure_does_not_stop_the_rest(self, ps, monkeypatch):
         calls = []
-        def flaky(kind, param, lat, lon, dt):
+        def flaky(kind, param, lat, lon, dt, source=None):
             calls.append(lat)
             if len(calls) == 1:
                 raise RuntimeError("boom")
@@ -188,8 +189,9 @@ class TestBuilderHook:
         from weather_radar.lib import hotcache
         seen = []
         monkeypatch.setattr(hotcache, "list_watched", lambda: {"urls": [MAP_URL, "/graph/?x=1"]})
-        monkeypatch.setattr(b, "build_for_url", lambda url: True)
-        monkeypatch.setattr(ps, "warm_url", lambda url: seen.append(url))
+        monkeypatch.setattr(b, "build_for_url", lambda url, source=None: True)
+        monkeypatch.setattr(ps, "warm_url", lambda url, all_models=False, sources=None:
+                            None if all_models else seen.append(url))      # (pins' location pages: test_location_prewarm)
         b._build_pass()
         assert seen == [MAP_URL, "/graph/?x=1"]
 
@@ -198,8 +200,8 @@ class TestBuilderHook:
         from weather_radar.lib import hotcache
         monkeypatch.setattr(hotcache, "list_watched", lambda: {"urls": ["a", "b"]})
         built = []
-        monkeypatch.setattr(b, "build_for_url", lambda url: built.append(url) or True)
-        monkeypatch.setattr(ps, "warm_url", lambda url: (_ for _ in ()).throw(RuntimeError("x")))
+        monkeypatch.setattr(b, "build_for_url", lambda url, source=None: built.append(url) or True)
+        monkeypatch.setattr(ps, "warm_url", lambda url, all_models=False, sources=None: (_ for _ in ()).throw(RuntimeError("x")))
         b._build_pass()
         assert built == ["a", "b"]
 
@@ -291,7 +293,7 @@ class TestAqiPointSeries:
 class TestAqiGraphEndpoint:
     def test_aqi_graph_endpoint_answers(self, ps, aqi_fit, monkeypatch):
         import weather_radar.server.api.models as m
-        monkeypatch.setattr(ps, "_compute", lambda kind, param, lat, lon, dt:
+        monkeypatch.setattr(ps, "_compute", lambda kind, param, lat, lon, dt, source=None:
                             m._point_series(kind, param, lat, lon, dt))
         fc = m.models("aqi", "pm25", LAT, LON, dt=450)
         assert len(fc["features"]) == 49 and fc["features"][0]["properties"]["uom"] == "AQI"
@@ -309,7 +311,7 @@ class TestAqiGraphEndpoint:
         # token unknown BEFORE the compute (nothing downloaded yet), known after
         import weather_radar.server.api.models as m
         seq = iter([None, 100.0, 100.0, 100.0])
-        monkeypatch.setattr(ps, "_token", lambda kind, param: next(seq))
+        monkeypatch.setattr(ps, "_token", lambda kind, param, source=None: next(seq))
         a = m.models("aqi", "pm25", LAT, LON, dt=450); _join_saves()
         assert sc.read(sc.path_for("aqi", "pm25", LAT, LON, 450)) is not None
 

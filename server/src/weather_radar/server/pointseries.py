@@ -39,20 +39,20 @@ def _base_kind(kind):
     return str(kind)[:-len(MINUTES)] if str(kind).endswith(MINUTES) else kind
 
 
-def _token(kind, param):
-    """Current data-version token for this attribute (None if unknown)."""
+def _token(kind, param, source=None):
+    """Current data-version token for this attribute (None if unknown) in `source` (None: the default one)."""
     try:
         from weather_radar.server.bundle import _source_token
-        return _source_token(param, _base_kind(kind))
+        return _source_token(param, _base_kind(kind), source)
     except Exception:
         return None
 
 
-def _compute(kind, param, lat, lon, dt):
+def _compute(kind, param, lat, lon, dt, source=None):
     from weather_radar.server.api import models as api
     if str(kind).endswith(MINUTES):
-        return api._minute_series(_base_kind(kind), param, lat, lon)
-    return api._point_series(kind, param, lat, lon, dt)
+        return api._minute_series(_base_kind(kind), param, lat, lon, source)
+    return api._point_series(kind, param, lat, lon, dt, source)
 
 
 def _has_data(result):
@@ -78,44 +78,65 @@ def _store_in_background(path, data, token, managed=False):
     threading.Thread(target=go, name="series-cache-save", daemon=True).start()
 
 
-def point_series(kind, param, lat, lon, dt):
+def unsupported(kind, param, source=None):
+    """True if forecast source `source` (None: the active one) has no `param` at all (the IFS has no visibility,
+    say): its series is empty, and nothing is fitted or cached for it. Air quality is its own data path."""
+    if _base_kind(kind) == "aqi":
+        return False
+    try:
+        from weather_radar.lib import source as forecast_sources
+        return not forecast_sources.get(source).supports(param)
+    except Exception:
+        return False
+
+
+def _empty(kind):
+    if str(kind).endswith(MINUTES):
+        return {"uom": "", "start": None, "step": MINUTE_STEP, "values": []}
+    return {"type": "FeatureCollection", "features": []}
+
+
+def point_series(kind, param, lat, lon, dt, source=None):
     """The series for the graph endpoint: from the cache when current, else
     computed (and cached for next time). Gridded sources only (NBM and the AQI
-    grid), each of which has a cheap data-version check."""
-    token = _token(kind, param)
-    path = seriescache.path_for(kind, param, lat, lon, dt)
+    grid), each of which has a cheap data-version check. `source` is the forecast source (None: the default). An
+    attribute the source doesn't have is an empty series, at once."""
+    if unsupported(kind, param, source):
+        return _empty(kind)
+    token = _token(kind, param, source)
+    path = seriescache.path_for(kind, param, lat, lon, dt, source=source)
     if token is not None:
         hit = seriescache.get(path, token)
         if hit is not None:
             return hit
-    result = _compute(kind, param, lat, lon, dt)
+    result = _compute(kind, param, lat, lon, dt, source)
     if _has_data(result):
         # Read the token AFTER computing: it labels the data actually used (and
         # exists even on the first request, before the source was on disk).
-        tok = _token(kind, param)
+        tok = _token(kind, param, source)
         if tok is not None:
             _store_in_background(path, result, tok)
     return result
 
 
-def cached_series(kind, param, lat, lon, dt):
+def cached_series(kind, param, lat, lon, dt, source=None):
     """The series ONLY if the cache already holds it (current, or the previous cycle's while a managed entry is
     being rebuilt), else None. Never computes: what a pinned token's request reads (see scope.py)."""
-    token = _token(kind, param)
+    token = _token(kind, param, source)
     if token is None:
         return None
-    return seriescache.get(seriescache.path_for(kind, param, lat, lon, dt), token)
+    return seriescache.get(seriescache.path_for(kind, param, lat, lon, dt, source=source), token)
 
 
-def cached_minute_series(kind, param, lat, lon):
+def cached_minute_series(kind, param, lat, lon, source=None):
     """minute_series, from the cache only (None when it doesn't hold it)."""
-    return cached_series(str(kind) + MINUTES, param, lat, lon, MINUTE_STEP)
+    return cached_series(str(kind) + MINUTES, param, lat, lon, MINUTE_STEP, source)
 
 
-def minute_series(kind, param, lat, lon):
+def minute_series(kind, param, lat, lon, source=None):
     """The graph page's minute series (see api.models.minutes), from the cache when current, else computed (and
     cached): point_series under the kind `<kind>:minutes`, so it is never mistaken for a 60 s point series."""
-    return point_series(str(kind) + MINUTES, param, lat, lon, MINUTE_STEP)
+    return point_series(str(kind) + MINUTES, param, lat, lon, MINUTE_STEP, source)
 
 
 # --- The location outlook ---------------------------------------------------
@@ -164,13 +185,13 @@ def _points(result, attribute):
     return out
 
 
-def outlook_series(lat, lon, fetch=None):
+def outlook_series(lat, lon, fetch=None, source=None):
     """{attribute: [(unix_seconds, value)]} for every attribute the location page uses, at one point, each
     from the same cached series the graph and forecast pages read (a file read once it's been computed). An
     attribute with no data here (the air-quality grid covers less than the weather grid) or that fails is
     left out, and the outlook says it is missing; one failing never takes the rest down."""
     from concurrent.futures import ThreadPoolExecutor
-    fetch = fetch or point_series
+    fetch = fetch or (lambda kind, attribute, la, lo, step: point_series(kind, attribute, la, lo, step, source))
 
     def one(item):
         name, (kind, attribute, step) = item
@@ -258,14 +279,14 @@ def targets_for_url(url, all_models=False):
     return uniq
 
 
-def warm(kind, param, lat, lon, dt):
+def warm(kind, param, lat, lon, dt, source=None):
     """Make sure one series is cached for the current data, marked as managed
     (so it keeps being served while the next cycle's is built). Returns one of
     "fresh", "marked", "built", "skipped", "empty"."""
-    token = _token(kind, param)
+    token = _token(kind, param, source)
     if token is None:
         return "skipped"
-    path = seriescache.path_for(kind, param, lat, lon, dt)
+    path = seriescache.path_for(kind, param, lat, lon, dt, source=source)
     if seriescache.is_fresh(path, token):
         entry = seriescache.read(path)
         if entry.get("managed"):
@@ -273,24 +294,32 @@ def warm(kind, param, lat, lon, dt):
         # A request cached it first: same data, just promote it to managed.
         _store(path, entry["data"], entry["token"], True)
         return "marked"
-    result = _compute(kind, param, lat, lon, dt)
+    result = _compute(kind, param, lat, lon, dt, source)
     if not _has_data(result):
         return "empty"
-    _store(path, result, _token(kind, param) or token, True)
+    _store(path, result, _token(kind, param, source) or token, True)
     return "built"
 
 
-def warm_url(url, all_models=False):
-    """Pre-warm everything a watched URL implies (see targets_for_url). Returns {status: count}."""
+def warm_url(url, all_models=False, sources=None):
+    """Pre-warm everything a watched URL implies (see targets_for_url), for each forecast source named in `sources`
+    (None: every source the hot cache keeps, see source.hot_names). Air-quality series are the same in every
+    source, so they are warmed once.
+    Returns {status: count}."""
+    from weather_radar.lib import source as forecast_sources
+    names = list(sources) if sources is not None else forecast_sources.hot_names()
     counts = {}
     for kind, attr, lat, lon, dt in targets_for_url(url, all_models):
-        try:
-            status = warm(kind, attr, lat, lon, dt)
-        except Exception:
-            logger.warning("series pre-warm failed: %s %s %.4f,%.4f dt=%s",
-                           kind, attr, lat, lon, dt, exc_info=True)
-            status = "error"
-        counts[status] = counts.get(status, 0) + 1
+        for i, name in enumerate(names):
+            if kind == "aqi" and i:
+                continue
+            try:
+                status = warm(kind, attr, lat, lon, dt, name)
+            except Exception:
+                logger.warning("series pre-warm failed: %s %s %.4f,%.4f dt=%s source=%s",
+                               kind, attr, lat, lon, dt, name, exc_info=True)
+                status = "error"
+            counts[status] = counts.get(status, 0) + 1
     if counts.get("built"):
         logger.warning("series pre-warm %s: %s", url.split("?")[0], counts)
     return counts

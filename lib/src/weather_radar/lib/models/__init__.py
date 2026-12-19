@@ -1,8 +1,8 @@
 """Weather-layer ensembles.
 
-NBM (the National Blend of Models GRIB grid, see lib.nbm) is the app's only
-weather source for the animated layers; air quality is a separate NAQFC path
-(lib.aqi) handled by its own endpoints.
+The ensembles are handed a forecast source (lib.source: the NBM, or ECMWF's IFS)
+and fit whatever it serves; they hold nothing model-specific. Air quality is a
+separate NAQFC path (lib.aqi) handled by its own endpoints.
 """
 
 

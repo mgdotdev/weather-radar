@@ -68,8 +68,10 @@ def _nbm_user_agent():
     from .connection import noaa_user_agent
     return noaa_user_agent(warn=False)
 
-# NBM runs 4x/day. Try newest first, fall back.
-CYCLES = ("18", "12", "06", "00")
+# NBM runs every hour; each reaches about as far as the 00/06/12/18 UTC run before it (05Z stops at f259, i.e. 00Z +
+# 264 h). Try newest first, fall back. A newer, shorter run is carried on by an older one that reaches further (see
+# forecast_plan), so every forecast hour comes from the latest data there is for it.
+CYCLES = tuple("%02d" % h for h in range(23, -1, -1))
 
 # TTL freshness (seconds): a record file younger than this is fresh.
 NBM_TTL_SECONDS = int(os.environ.get("NBM_TTL_SECONDS", "3600"))
@@ -251,9 +253,9 @@ _CYCLE_PROBE_LOCK = threading.Lock()
 # After a lookup (or a bucket listing) that reached nothing (the network or the bucket is down), don't try again
 # for this long: every caller asking meanwhile would otherwise start its own round of probes, each retried.
 _FAIL_RECHECK_SECONDS = int(os.environ.get("NBM_FAIL_RECHECK_SECONDS", "60"))
-# Re-resolve the latest cycle at most this often (NBM publishes ~hourly cycles
-# but each takes time to appear; probing every request is wasteful).
-_CYCLE_RECHECK_SECONDS = int(os.environ.get("NBM_CYCLE_RECHECK_SECONDS", "900"))
+# Re-resolve the latest cycle at most this often (NBM publishes a run every hour, ~45 min after its time; probing
+# every request is wasteful, and a check is cheap: a missing .idx for the next run, and cached listings).
+_CYCLE_RECHECK_SECONDS = int(os.environ.get("NBM_CYCLE_RECHECK_SECONDS", "300"))
 # A new cycle is not switched to while NOAA is still uploading it (its first hour appears minutes before its last;
 # switching at the first one gave a forecast window of a day or two instead of eleven). Until it is complete the
 # previous cycle stays in use, and the new one is looked at again this often, so the switch follows within a minute
@@ -342,14 +344,53 @@ def _http_get(url, rng=None, timeout=60):
 
 
 def _cycle_available(day, cc):
-    """True if this cycle's core dir has at least the f001 CONUS idx."""
-    return _http_get(_idx_url(day, cc, 1)) is not None
+    """True if this cycle's core dir has at least the f001 CONUS idx, False if it hasn't, None if the bucket can't
+    be reached right now (the probe then stops: every other run would fail the same way, each after its retries)."""
+    status, _content = _http_fetch(_idx_url(day, cc, 1))
+    if status == "ok":
+        return True
+    return None if status == "error" else False
 
 
 def _complete(hours, reference):
     """Whether a cycle's published `hours` are the whole forecast: as many hours, reaching as far, as `reference`
-    (the cycle it would replace, or the usual schedule)."""
+    (see _reference_hours)."""
     return len(hours) >= len(reference) and max(hours) >= max(reference)
+
+
+_SAME_HOUR = {}           # (day, cc) -> (when looked up, the hours of the same hour's run a day earlier, or None)
+_SAME_HOUR_RETRY_SECONDS = 3600
+
+
+def _same_hour_yesterday(day, cc):
+    """The published hours of the run at the same hour a day before (day, cc), or None. Runs of the same hour share a
+    schedule (05Z: 107 hours to f259; 06Z: 108 to f264; 07Z: 264 to f264 ...), so this is what this run looks like
+    complete. A finished run never changes: looked up once (a failed lookup again after an hour)."""
+    key = (day, cc)
+    now = time.time()
+    with _HOURS_LOCK:
+        hit = _SAME_HOUR.get(key)
+    if hit is not None and (hit[1] is not None or now - hit[0] < _SAME_HOUR_RETRY_SECONDS):
+        return hit[1]
+    prev = (datetime.strptime(day + cc, "%Y%m%d%H") - timedelta(days=1))
+    hours = _list_published_hours(prev.strftime("%Y%m%d"), prev.strftime("%H"))
+    with _HOURS_LOCK:
+        _SAME_HOUR[key] = (now, hours or None)
+        for k in [k for k in _SAME_HOUR if k < key and k != key][:-48]:      # (keep about two days of answers)
+            _SAME_HOUR.pop(k, None)
+    return hours or None
+
+
+def _reference_hours(day, cc, previous, default):
+    """What (day, cc) looks like complete: the same hour's run a day earlier (same schedule); else, for a 00/06/12/18
+    run, `default` (the cycle in use, or the usual schedule); else the usual schedule cut where this hour's runs
+    stop (they reach as far as the 00/06/12/18 run before them: 05Z to f259, i.e. 00Z + 264 h)."""
+    same = _same_hour_yesterday(day, cc)
+    if same:
+        return same
+    if int(cc) % 6 == 0:
+        return default
+    return [h for h in _DEFAULT_HOURS if h <= 264 - int(cc) % 6] or default
 
 
 def latest_cycle(force=False):
@@ -400,20 +441,25 @@ def _probe_latest_cycle(previous):
 
     today = datetime.now(timezone.utc)
     resolved, pending, fallback = None, None, None
+    unreachable = False
     for ago in (0, 1):
         day = (today - timedelta(days=ago)).strftime("%Y%m%d")
         for cc in CYCLES:
             # Don't consider a future cycle on today's date.
             if ago == 0 and int(cc) > today.hour:
                 continue
-            if not _cycle_available(day, cc):
+            available = _cycle_available(day, cc)
+            if available is None:
+                unreachable = True
+                break
+            if not available:
                 continue
             key = (day, cc)
             fallback = fallback or key
             hours = _published_hours(day, cc, fresh=(key != previous))
             with _HOURS_LOCK:
                 listed = key in _HOURS_CACHE              # (a real listing, not the default schedule standing in for one)
-            if not listed or _complete(hours, reference):
+            if not listed or _complete(hours, _reference_hours(day, cc, previous, reference)):
                 resolved = key
             else:
                 since = _PENDING_SINCE.setdefault(key, now)
@@ -425,9 +471,11 @@ def _probe_latest_cycle(previous):
                     pending = pending or (key, len(hours))
                     continue
             break
-        if resolved:
+        if resolved or unreachable:
             break
-    resolved = resolved or fallback               # (nothing complete at all: the newest there is, as before)
+    # Nothing complete at all: the newest there is, as before; unless the bucket went unreachable on the way (then
+    # keep the cycle in use rather than take a newer one that may still be uploading).
+    resolved = resolved or (None if unreachable else fallback)
     if resolved is None:
         # Nothing could be reached: keep the cycle in use (its files are on disk), and don't look again for a while.
         with _CYCLE_LOCK:
@@ -525,6 +573,171 @@ def _published_hours(day, cc, fresh=False):
     with _HOURS_LOCK:
         _HOURS_CACHE[key] = (now, hours)
     return hours
+
+
+# --- The forecast plan: the newest run, carried on by an older one that reaches further ----------------------------
+
+_EXTENSION = {}                 # primary (day, cc) -> (when looked up, extension (day, cc) or None)
+_EXTENSION_LOOKBACK = 12        # runs before the primary looked at
+_EXTENSION_RETRY_SECONDS = 600  # an answer of "none" is looked at again after this long (an older run may finish)
+
+
+def _init_epoch(day, cc):
+    return int(datetime.strptime(day + cc, "%Y%m%d%H").replace(tzinfo=timezone.utc).timestamp())
+
+
+def _last_valid(day, cc, hours=None):
+    hours = _published_hours(day, cc) if hours is None else hours
+    return _init_epoch(day, cc) + max(hours) * 3600 if hours else None
+
+
+def extension_cycle(primary):
+    """The newest run older than `primary` (within _EXTENSION_LOOKBACK hours) whose forecast reaches later, or None.
+    Its listing must be a real one (not the default schedule standing in for an unreachable one)."""
+    if primary is None:
+        return None
+    now = time.time()
+    with _CYCLE_LOCK:
+        hit = _EXTENSION.get(primary)
+    if hit is not None and (hit[1] is not None or now - hit[0] < _EXTENSION_RETRY_SECONDS):
+        return hit[1]
+    reach = _last_valid(*primary)
+    found = None
+    t = datetime.strptime(primary[0] + primary[1], "%Y%m%d%H")
+    for i in range(1, _EXTENSION_LOOKBACK + 1):
+        u = t - timedelta(hours=i)
+        key = (u.strftime("%Y%m%d"), u.strftime("%H"))
+        hours = _published_hours(*key)
+        with _HOURS_LOCK:
+            listed = key in _HOURS_CACHE
+        if listed and hours and reach is not None and _last_valid(*key, hours=hours) > reach:
+            found = key
+            break
+    with _CYCLE_LOCK:
+        _EXTENSION[primary] = (now, found)
+        for k in [k for k in _EXTENSION if k < primary]:
+            _EXTENSION.pop(k, None)
+    return found
+
+
+def forecast_plan():
+    """{"primary": (day, cc), "extension": (day, cc) | None} of the forecast now, or None when no run can be reached.
+    Every element is read from the primary for as far as it goes, then from the extension (see _load_grid)."""
+    primary = latest_cycle()
+    if primary is None:
+        return None
+    return {"primary": primary, "extension": extension_cycle(primary)}
+
+
+def _plan_for(day, cc, accum, spec=None):
+    """The records to read for an element of run (day, cc): [(fhour, None)] for an instantaneous one; for an
+    accumulation [(fhour, block_hours)], a gap-free tiling from f000 (see _accum_plan)."""
+    published = _published_hours(day, cc)
+    if not accum:
+        return [(fh, None) for fh in _instant_hours(published)]
+    if spec is not None:
+        plan = _accum_plan(day, cc, spec["var"], spec["level"], published)
+        if plan is not None:
+            return plan
+    return _accum_schedule(published)
+
+
+_ACCUM_PLANS = {}         # (day, cc, var, level, hours published) -> the tiling (a finished run's never changes)
+_ACCUM_FAILED = {}        # same key -> when its indexes last couldn't be read (not tried again for a minute)
+
+
+def _accum_plan(day, cc, var, level, published):
+    """The finest gap-free chain of an accumulation's blocks from f000 that reaches as far as any can, from the
+    blocks the run really publishes for it (its .idx files): runs lay them out differently (18Z: hourly to f48, then
+    48-54, 54-60 ...; 20Z: hourly to f48 but 46-52, 52-58 ...; 19Z: hourly snow only to f47, then 47-53 ...), so a
+    fixed schedule misses most of some runs' blocks. None when an index can't be read now (the caller then uses
+    the usual schedule)."""
+    import concurrent.futures
+    key = (day, cc, var, level, len(published), max(published) if published else None)
+    with _HOURS_LOCK:
+        hit = _ACCUM_PLANS.get(key)
+        failed = _ACCUM_FAILED.get(key)
+    if hit is not None:
+        return hit
+    if failed is not None and time.time() - failed < _FAIL_RECHECK_SECONDS:
+        return None
+    idx_var, want_extra = _VARIANTS.get(var, (var, ""))
+    if not published or _fetch_idx_lines(day, cc, published[0]) is _TRANSIENT:
+        with _HOURS_LOCK:                   # (the bucket can't be read now: don't try every hour's index, nor
+            _ACCUM_FAILED[key] = time.time()   # again for a minute)
+        return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_IDX_CONCURRENCY) as ex:
+        listed = list(ex.map(lambda fh: (fh, _fetch_idx_lines(day, cc, fh)), published))
+    blocks = set()
+    for fh, lines in listed:
+        if lines is _TRANSIENT:
+            with _HOURS_LOCK:
+                _ACCUM_FAILED[key] = time.time()
+            return None
+        for ln in lines or ():
+            p = ln.split(":")
+            if len(p) < 6 or p[3] != idx_var or p[4] != level:
+                continue
+            if (p[6] if len(p) > 6 else "") != want_extra:
+                continue
+            m = re.match(r"(\d+)-(\d+) hour acc", p[5])
+            if m and int(m.group(2)) == fh and int(m.group(1)) < fh:
+                blocks.add((int(m.group(1)), fh))
+    plan = _tile(blocks)
+    with _HOURS_LOCK:
+        _ACCUM_PLANS[key] = plan
+        if len(_ACCUM_PLANS) > 512:
+            for k in list(_ACCUM_PLANS)[:256]:
+                _ACCUM_PLANS.pop(k, None)
+    return plan
+
+
+def _tile(blocks):
+    """[(end, length)] tiling [0, R] with `blocks` ((start, end) hours), R as far as any chain from 0 reaches, using
+    the shortest block at each step that still lets the chain reach R (the finest detail without losing reach)."""
+    by_start = {}
+    for a, b in blocks:
+        by_start.setdefault(a, []).append(b)
+    reach = {}
+
+    def far(t):                         # (the furthest end a chain from t reaches)
+        if t in reach:
+            return reach[t]
+        reach[t] = t                    # (guards a cycle, which blocks with start < end can't make)
+        best = t
+        for b in by_start.get(t, ()):
+            best = max(best, far(b))
+        reach[t] = best
+        return best
+
+    goal = far(0)                       # (a chain is at most a few hundred blocks: well within recursion limits)
+    out, t = [], 0
+    while t < goal:
+        nxt = min(b for b in by_start[t] if far(b) == goal)
+        out.append((nxt, nxt - t))
+        t = nxt
+    return out
+
+
+def _extension_plan(primary, ext, accum, last_epoch, spec=None):
+    """The extension run's records that carry an element on after the primary's last one (valid at `last_epoch`):
+    for an instantaneous element every record valid later; for an accumulation the contiguous chain of blocks
+    STARTING at last_epoch (so no amount is counted twice or skipped), or none if no block starts there."""
+    if ext is None or last_epoch is None:
+        return []
+    init = _init_epoch(*ext)
+    plan = _plan_for(*ext, accum, spec)
+    if not accum:
+        return [(fh, b) for fh, b in plan if init + fh * 3600 > last_epoch]
+    chain, at = [], last_epoch
+    for fh, block in plan:
+        start = init + (fh - block) * 3600
+        if start == at:
+            chain.append((fh, block))
+            at = init + fh * 3600
+        elif start > at:
+            break
+    return chain
 
 
 # --- Negative cache for missing (cycle, hour, element) records --------------
@@ -818,6 +1031,59 @@ def _parse_record(path, want_index=True):
             ec.codes_release(gid)
 
 
+# --- Old runs' files ----------------------------------------------------------------------------------------------
+#
+# With a run every hour, the records of runs no longer used would pile up (about 2 GB of GRIB and decoded frames per
+# run read): the decoded file of a record is replaced when a newer run writes the SAME name (save_decoded), but the
+# hourly runs' 3-hourly steps fall on different hours (f258, f259, f260 ...), so most names never come again.
+
+_RECORD_NAME = re.compile(r"^nbm\.(\d{8})\.(\d{2})\.f\d{3}\.")
+PRUNE_GRACE_SECONDS = int(os.environ.get("NBM_PRUNE_GRACE_SECONDS", "3600"))    # (the run before the newest)
+
+
+def prune(keep, cutoff, root=None):
+    """Delete every NBM record file (GRIB, decoded, leftover temporaries) of a run that is not in `keep` ((day, cc)
+    pairs) and started before `cutoff` (epoch). Returns how many files were removed. A worker still reading a removed
+    decoded file keeps its mapping; one that needs a removed GRIB fetches it again."""
+    root = root or NBM_DIR
+    keep = {tuple(k) for k in keep}
+    removed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        m = _RECORD_NAME.match(name)
+        if not m or (m.group(1), m.group(2)) in keep:
+            continue
+        try:
+            if _init_epoch(m.group(1), m.group(2)) >= cutoff:
+                continue
+            os.unlink(os.path.join(root, name))
+            removed += 1
+        except (OSError, ValueError):
+            continue
+    if removed:
+        logger.warning("NBM: removed %d files of runs no longer used", removed)
+    return removed
+
+
+def prune_old_runs():
+    """Remove the files of runs the forecast no longer reads: all but the newest run, the one carrying it on, and
+    those started within PRUNE_GRACE_SECONDS before the newest (a worker may still be on one of those for a few
+    minutes). Through the cache writer, which owns the files. Returns the number removed (0 if nothing is known)."""
+    fplan = forecast_plan()
+    if fplan is None:
+        return 0
+    keep = [k for k in (fplan["primary"], fplan["extension"]) if k is not None]
+    cutoff = _init_epoch(*fplan["primary"]) - PRUNE_GRACE_SECONDS
+    try:
+        from . import cachewriter
+        return cachewriter.prune_nbm(keep, cutoff)
+    except Exception:
+        return 0
+
+
 # --- Decoded frames: one decode per record, shared by every worker ---------------
 #
 # Each record is decoded once and its values kept as float32 in a file beside the GRIB, which every worker
@@ -972,21 +1238,18 @@ def _load_grid(attribute):
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return None
-    cyc = latest_cycle()
-    if cyc is None:
+    fplan = forecast_plan()
+    if fplan is None:
         return None
-    day, cc = cyc
+    day, cc = fplan["primary"]
+    ext = fplan["extension"]
     var, level = spec["var"], spec["level"]
     accum = spec.get("accum", False)
-    published = _published_hours(day, cc)
-    if accum:
-        plan = _accum_schedule(published)            # [(fhour, block_hours)]
-    else:
-        plan = [(fh, None) for fh in _instant_hours(published)]
+    plan = _plan_for(day, cc, accum, spec)           # [(fhour, block_hours|None)]
     if not plan:
         return None
 
-    cache_key = (day, cc, attribute, len(plan), plan[-1][0])
+    cache_key = (day, cc, attribute, len(plan), plan[-1][0], ext)
     with _GRID_CACHE_LOCK:
         cached = _GRID_CACHE.get(attribute)
         if (cached is not None and cached["key"] == cache_key
@@ -998,6 +1261,19 @@ def _load_grid(attribute):
     if tree is None or not deduped:
         return None
     _remember_index(tree)
+    carried = 0
+    if ext is not None:
+        # After the newest run's last record of THIS element (an element can stop sooner than the run: VIS at f078),
+        # the older run that reaches further carries it on.
+        eplan = _extension_plan((day, cc), ext, accum, deduped[-1][0], spec)
+        if eplan:
+            _t, eframes, e_skipped = _read_records(ext[0], ext[1], var, level, eplan, tree)
+            tail = [(e, v) for e, v in eframes if e > deduped[-1][0]]
+            if accum:
+                tail = _contiguous(eplan, ext, tail)  # (past a hole in the chain every later total would be off)
+            deduped = deduped + tail
+            carried = len(tail)
+            n_skipped += e_skipped
 
     # Cycle init (f000) epoch: the cumulative-total anchor for accumulation.
     init = int(datetime.strptime(day, "%Y%m%d")
@@ -1010,14 +1286,28 @@ def _load_grid(attribute):
                            if n_skipped else None)}
     with _GRID_CACHE_LOCK:
         _GRID_CACHE[attribute] = result
+    more = ("; %d more from %s/%s" % ((carried,) + tuple(ext))) if carried else ""
     if n_skipped:
-        logger.warning("NBM parsed %s: %d frames (cycle %s/%s), %d hour(s) "
+        logger.warning("NBM parsed %s: %d frames (cycle %s/%s%s), %d hour(s) "
                        "unavailable right now; retrying in %ds", attribute,
-                       len(deduped), day, cc, n_skipped, _INCOMPLETE_RETRY_SECONDS)
+                       len(deduped), day, cc, more, n_skipped, _INCOMPLETE_RETRY_SECONDS)
     else:
-        logger.warning("NBM parsed %s: %d frames (cycle %s/%s)",
-                       attribute, len(deduped), day, cc)
+        logger.warning("NBM parsed %s: %d frames (cycle %s/%s%s)",
+                       attribute, len(deduped), day, cc, more)
     return result
+
+
+def _contiguous(eplan, ext, frames):
+    """The frames of an accumulation's extension chain up to its first block that wasn't read."""
+    init = _init_epoch(*ext)
+    by = dict(frames)
+    out = []
+    for fh, _block in eplan:
+        e = init + fh * 3600
+        if e not in by:
+            break
+        out.append((e, by[e]))
+    return out
 
 
 # The grid index (lat/lon -> cell) is the same for every record of the region, so once any load has built it, a
@@ -1057,19 +1347,18 @@ def _load_window(attribute, window):
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return None
-    cyc = latest_cycle()
-    if cyc is None:
+    fplan = forecast_plan()
+    if fplan is None:
         return None
-    day, cc = cyc
+    day, cc = fplan["primary"]
     accum = spec.get("accum", False)
-    published = _published_hours(day, cc)
-    plan = _accum_schedule(published) if accum else [(fh, None) for fh in _instant_hours(published)]
+    plan = _plan_for(day, cc, accum, spec)
     if not plan:
         return None
-    init = int(datetime.strptime(day, "%Y%m%d").replace(hour=int(cc), tzinfo=timezone.utc).timestamp())
+    init = _init_epoch(day, cc)
     with _GRID_CACHE_LOCK:
         cached = _GRID_CACHE.get(attribute)
-    if cached is not None and cached["key"] == (day, cc, attribute, len(plan), plan[-1][0]) \
+    if cached is not None and cached["key"] == (day, cc, attribute, len(plan), plan[-1][0], fplan["extension"]) \
             and cached.get("retry_at") is None:
         return {**cached, "anchor": cached["init"], "edges": (True, True), "whole": True}
     lo, hi, margin = window
@@ -1156,22 +1445,27 @@ def cycle_token(attribute):
     plus 0.01 per published forecast hour, or 0.0 if unknown. It increases when
     a newer cycle appears or when more hours of the current cycle land (so a
     bundle built mid-upload is superseded), and — unlike a file mtime — does NOT
-    change when the same data is merely re-fetched or re-stamped."""
+    change when the same data is merely re-fetched or re-stamped. An older run
+    carrying the forecast on past the newest one's end (see forecast_plan) adds a
+    small amount that depends on which run it is, so finding or changing it is a
+    new version too."""
     attribute = _primary(attribute)
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return 0.0
-    cyc = latest_cycle()
-    if cyc is None:
+    fplan = forecast_plan()
+    if fplan is None:
         return 0.0
-    day, cc = cyc
+    day, cc = fplan["primary"]
     try:
-        init = datetime.strptime(day + cc, "%Y%m%d%H").replace(
-            tzinfo=timezone.utc).timestamp()
+        init = _init_epoch(day, cc)
     except ValueError:
         return 0.0
     n = len(_forecast_hours(spec.get("accum", False), _published_hours(day, cc)))
-    return init + 0.01 * n
+    token = init + 0.01 * n
+    if fplan["extension"] is not None:
+        token += 1e-4 * ((init - _init_epoch(*fplan["extension"])) / 3600.0)
+    return token
 
 
 def grid_mtime(attribute):
@@ -1181,21 +1475,19 @@ def grid_mtime(attribute):
     spec = ELEMENTS.get(attribute)
     if spec is None:
         return 0.0
-    cyc = latest_cycle()
-    if cyc is None:
+    fplan = forecast_plan()
+    if fplan is None:
         return 0.0
-    day, cc = cyc
     var = spec["var"]
-    hours = _forecast_hours(spec.get("accum", False), _published_hours(day, cc))
     newest = 0.0
-    for fhour in hours:
-        p = _record_path(day, cc, fhour, var)
-        try:
-            m = os.path.getmtime(p)
-            if m > newest:
-                newest = m
-        except OSError:
+    for cyc in (fplan["primary"], fplan["extension"]):
+        if cyc is None:
             continue
+        for fhour in _forecast_hours(spec.get("accum", False), _published_hours(*cyc)):
+            try:
+                newest = max(newest, os.path.getmtime(_record_path(cyc[0], cyc[1], fhour, var)))
+            except OSError:
+                continue
     return newest
 
 

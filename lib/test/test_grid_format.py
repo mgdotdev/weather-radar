@@ -128,14 +128,14 @@ class TestBundleGridFormat:
                   {"time": 3000, "vals": [12, 22]}]
         assert b._write_bundle(d, self._header(), iter(frames)) == 3
         # read_bundle_range returns the stored range (prefetch short-circuit).
-        monkeypatch.setattr(b, "_source_token", lambda m, k: 123.0)
+        monkeypatch.setattr(b, "_source_token", lambda m, k, source=None: 123.0)
         rng = b.read_bundle_range(*self.PARAMS)
         assert rng["uom"] == "AQI" and rng["max"] == 300
 
     def test_serve_emits_binary_header_then_frames(self, tmp_path, monkeypatch):
         from weather_radar.lib import framing as F
         b = self._mk(tmp_path, monkeypatch)
-        monkeypatch.setattr(b, "_source_token", lambda m, k: 123.0)
+        monkeypatch.setattr(b, "_source_token", lambda m, k, source=None: 123.0)
         b._write_bundle(b._bundle_dir(*self.PARAMS), self._header(rng=False),
                         iter([{"time": 1000, "vals": [10, 20]},
                               {"time": 2000, "vals": [11, None]},
@@ -164,7 +164,7 @@ class TestBundleGridFormat:
     def test_serve_without_header(self, tmp_path, monkeypatch):
         from weather_radar.lib import framing as F
         b = self._mk(tmp_path, monkeypatch)
-        monkeypatch.setattr(b, "_source_token", lambda m, k: 123.0)
+        monkeypatch.setattr(b, "_source_token", lambda m, k, source=None: 123.0)
         b._write_bundle(b._bundle_dir(*self.PARAMS),
                         self._header(coords=[[-116.9, 47.2]], rng=False),
                         iter([{"time": 2000, "vals": [11]}]))
@@ -190,7 +190,7 @@ class TestBundleLayersThroughServer:
     def b(self, tmp_path, monkeypatch):
         import weather_radar.server.bundle as b
         monkeypatch.setattr(b, "BUNDLE_DIR", str(tmp_path))
-        monkeypatch.setattr(b, "_source_token", lambda m, k: 500.0)
+        monkeypatch.setattr(b, "_source_token", lambda m, k, source=None: 500.0)
         return b
 
     def _build(self, b, epochs, base=0, token=500.0):

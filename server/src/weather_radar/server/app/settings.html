@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Settings — Weather Radar</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, system-ui, sans-serif; background: #f3f4f6; color: #1f2430; }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 20px; margin: 0 0 16px; }
+    h2 { font-size: 15px; margin: 0 0 4px; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 18px; margin-bottom: 16px;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
+    .help { font-size: 13px; color: #6b7280; margin: 0 0 14px; line-height: 1.45; }
+    .opt { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: start; padding: 10px 12px;
+           border: 1px solid #e5e7eb; border-radius: 10px; margin-bottom: 8px; cursor: pointer; }
+    .opt:hover { background: #f9fafb; }
+    .opt input { margin-top: 3px; }
+    .opt .t { font-weight: 600; font-size: 14px; }
+    .opt .d { grid-column: 2; font-size: 12px; color: #6b7280; }
+    .opt .layers { grid-column: 2; font-size: 12px; color: #9ca3af; }
+    .opt.active { border-color: #93c5fd; background: #eff6ff; }
+    .row { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+    button { cursor: pointer; border: none; border-radius: 8px; padding: 9px 14px; font-size: 14px; font-weight: 600; }
+    .primary { background: #2563eb; color: #fff; }
+    .primary:disabled { opacity: 0.5; cursor: default; }
+    .plain { background: #fff; color: #374151; border: 1px solid #d1d5db; }
+    .status { font-size: 13px; color: #6b7280; }
+    .ok { color: #047857; }
+    .toggle { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: start; margin-top: 14px;
+              padding-top: 14px; border-top: 1px solid #f0f0f0; cursor: pointer; }
+    .toggle input { margin-top: 3px; }
+    .toggle .t { font-weight: 600; font-size: 14px; }
+    .toggle .d { grid-column: 2; font-size: 12px; color: #6b7280; line-height: 1.45; }
+    .err { color: #b91c1c; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav aria-label="Breadcrumb" style="font-size:13px; margin-bottom:10px; color:#6b7488;">
+      <a href="/admin" style="color:#8aa4ff; text-decoration:none;">Admin</a>
+      <span style="margin:0 6px;">/</span>
+      <span>Settings</span>
+    </nav>
+    <h1>Settings</h1>
+
+    <section class="card" aria-labelledby="hSource">
+      <h2 id="hSource">Forecast source</h2>
+      <p class="help">The weather model every page and API request uses. Air quality is NOAA's NAQFC either way.
+        The hot cache builds the watched URLs for the new source on its next pass (a minute or so; longer the first
+        time a source's forecast is downloaded), so pages may load slowly until then.</p>
+      <div id="sources" role="radiogroup" aria-labelledby="hSource"></div>
+      <label class="toggle" for="allHot">
+        <input type="checkbox" id="allHot" />
+        <span class="t">Keep all sources hot</span>
+        <span class="d">The hot cache also keeps the sources that aren't shown built for every watched URL, so
+          switching is instant. That is roughly double the build work and disk (about 2.6 GB more for the IFS).</span>
+      </label>
+      <div class="row">
+        <button id="save" class="primary" type="button" disabled>Save</button>
+        <button id="reset" class="plain" type="button" hidden>Use the defaults</button>
+        <span id="status" class="status" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const saveBtn = document.getElementById("save");
+    const resetBtn = document.getElementById("reset");
+    let state = null, allHot = null;
+    const allHotEl = document.getElementById("allHot");
+
+    function say(text, cls) { statusEl.textContent = text || ""; statusEl.className = "status " + (cls || ""); }
+
+    async function api(method, body) {
+      const opts = { method, headers: { "Content-Type": "application/json" } };
+      if (body) opts.body = JSON.stringify(body);
+      const resp = await fetch("/api/admin/settings", opts);
+      if (resp.status === 401 || resp.status === 403) {
+        window.location.href = "/login?next=" + encodeURIComponent("/admin/settings");
+        throw new Error("admin session expired");
+      }
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok) throw new Error((data && data.detail) || `HTTP ${resp.status}`);
+      return data;
+    }
+
+    function chosen() {
+      const r = document.querySelector('input[name="source"]:checked');
+      return r ? r.value : null;
+    }
+
+    function changed() {
+      return (chosen() !== null && chosen() !== state.value) || allHotEl.checked !== allHot.value;
+    }
+
+    function render(data) {
+      state = data.forecast_source;
+      allHot = data.keep_all_sources_hot;
+      allHotEl.checked = !!allHot.value;
+      const root = document.getElementById("sources");
+      root.replaceChildren();
+      for (const o of state.options) {
+        const label = document.createElement("label");
+        label.className = "opt" + (o.name === state.value ? " active" : "");
+        const input = document.createElement("input");
+        input.type = "radio"; input.name = "source"; input.value = o.name; input.checked = o.name === state.value;
+        input.addEventListener("change", () => { saveBtn.disabled = !changed(); say(""); });
+        const t = document.createElement("span"); t.className = "t";
+        t.textContent = o.label + (o.name === state.default ? " (default)" : "");
+        const d = document.createElement("span"); d.className = "d"; d.textContent = o.description || "";
+        const l = document.createElement("span"); l.className = "layers";
+        l.textContent = "Layers: " + o.attributes.filter((a) => !a.startsWith("wind-u") && !a.startsWith("wind-v")).join(", ");
+        label.append(input, t, d, l);
+        root.appendChild(label);
+      }
+      saveBtn.disabled = true;
+      resetBtn.hidden = (state.saved == null || state.saved === state.default) && !allHot.saved;
+    }
+    allHotEl.addEventListener("change", () => { saveBtn.disabled = !changed(); say(""); });
+
+    saveBtn.addEventListener("click", async () => {
+      const body = {};
+      if (chosen() && chosen() !== state.value) body.forecast_source = chosen();
+      if (allHotEl.checked !== allHot.value) body.keep_all_sources_hot = allHotEl.checked;
+      if (!Object.keys(body).length) return;
+      saveBtn.disabled = true; say("Saving…");
+      try { render(await api("PUT", body)); say("Saved. Pages use it from their next request.", "ok"); }
+      catch (e) { say("Could not save: " + e.message, "err"); saveBtn.disabled = false; }
+    });
+    resetBtn.addEventListener("click", async () => {
+      say("Saving…");
+      try { render(await api("PUT", { clear: ["forecast_source", "keep_all_sources_hot"] })); say("Back to the defaults.", "ok"); }
+      catch (e) { say("Could not save: " + e.message, "err"); }
+    });
+
+    api("GET").then(render).catch((e) => say("Could not load the settings: " + e.message, "err"));
+  </script>
+</body>
+</html>

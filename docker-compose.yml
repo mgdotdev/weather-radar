@@ -65,6 +65,10 @@ services:
       # GEOCODE_MAX_WAIT: "3.0"         # max wait for a geocode slot before 503
       # WR_AQI_UPSAMPLE: "1"
       # WR_NBM_UPSAMPLE: "1"
+      # WR_FORECAST_SOURCE: "nbm"       # forecast source until one is chosen at /admin/settings (nbm | ifs)
+      # WR_FORECAST_SOURCES: "nbm,ifs"  # the sources /admin/settings offers; default all
+      # WR_IFS_SNOW_RATIO: "10"         # IFS snowfall is water equivalent: inches of snow per inch of water
+      # WR_IFS_UPSAMPLE: "4"            # IFS is a 0.25 degree grid; densify it this many times
       # NBM_REGION: "co"
       # NBM_TTL_SECONDS: "3600"
       # WR_DECODED_STORE: "0"           # keep decoded forecast frames in memory instead of on disk (see README)

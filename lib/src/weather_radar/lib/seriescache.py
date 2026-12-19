@@ -65,30 +65,41 @@ def _aqi_decimals():
         return 1
 
 
-def _content_version(attribute):
+def _content_version(attribute, source=None):
     try:
-        from .nbm import content_version
-        return content_version(str(attribute))
+        from . import source as sources
+        return sources.get(source).content_version(str(attribute))
     except Exception:
         return 1
 
 
-def path_for(kind, attribute, lat, lon, dt, root=None):
+def path_for(kind, attribute, lat, lon, dt, root=None, source=None):
     """Cache file for one series. Coordinates are rounded to 6 decimals (as the
     graph links write them) and dt is normalized, so `dt=0` and `dt=3600` are
-    one entry."""
+    one entry. `source` (a forecast source name; None is the default one) is part of the key for every source
+    but the NBM, whose keys are what they were before sources existed."""
     parts = ["v%d" % FORMAT_VERSION, str(kind), str(attribute),
              "%.6f" % round(float(lat), 6), "%.6f" % round(float(lon), 6), str(normalize_step(dt))]
-    cv = _content_version(attribute)
+    cv = _content_version(attribute, source)
     if cv > 1:                                  # (unlisted attributes keep the keys they had)
         parts.append("c%d" % cv)
     if str(kind) == "aqi":                      # (entries rounded to another number of decimals are not served)
         decimals = _aqi_decimals()
         if decimals != 1:
             parts.append("d%d" % decimals)
+    elif _source_tag(source):                   # (air quality is the same whichever source is chosen)
+        parts.append("s:" + _source_tag(source))
     sig = "|".join(parts)
     name = hashlib.sha256(sig.encode()).hexdigest()[:20] + ".json.gz"
     return os.path.join(root or SERIES_ROOT, name)
+
+
+def _source_tag(source):
+    try:
+        from . import source as sources
+        return sources.tag_for(source)
+    except Exception:
+        return ""
 
 
 def pack(data, token, managed=False):

@@ -49,10 +49,10 @@ def test_the_builder_warms_every_maps_pins_location_pages_after_the_other_models
     monkeypatch.setattr(hotcache, "list_watched", lambda: {"urls": [MAP, plain_map], "all_models": [MAP]})
     monkeypatch.setattr(bundle, "_other_model_urls", lambda url: [other] if url == MAP else [])
     calls = []
-    monkeypatch.setattr(bundle, "build_for_url", lambda url: calls.append(("build", url)))
-    monkeypatch.setattr(pointseries, "warm_url", lambda url, all_models=False: calls.append(("warm", url, all_models)))
+    monkeypatch.setattr(bundle, "build_for_url", lambda url, source=None: calls.append(("build", url)))
+    monkeypatch.setattr(pointseries, "warm_url", lambda url, all_models=False, sources=None: calls.append(("warm", url, all_models)))
     from weather_radar.server import locationcache
-    monkeypatch.setattr(locationcache, "refresh_future", lambda points: calls.append(("pages", sorted(points))))
+    monkeypatch.setattr(locationcache, "refresh_future", lambda points, sources=None, keep=None: calls.append(("pages", sorted(points))))
     bundle._build_pass()
     assert calls == [("build", MAP), ("warm", MAP, False), ("build", plain_map), ("warm", plain_map, False),
                      ("build", other), ("warm", other, False), ("warm", MAP, True), ("warm", plain_map, True),
@@ -60,6 +60,7 @@ def test_the_builder_warms_every_maps_pins_location_pages_after_the_other_models
 
 
 def test_warm_url_warms_each_location_series_once(monkeypatch):
+    monkeypatch.setenv("WR_FORECAST_SOURCES", "nbm")      # (every source's: test_forecast_source)
     seen = []
     monkeypatch.setattr(pointseries, "warm", lambda *t: seen.append(t) or "built")
     counts = pointseries.warm_url("http://h/location/?lat=47.67&lon=-116.78")

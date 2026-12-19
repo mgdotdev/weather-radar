@@ -527,7 +527,7 @@ class TestCacheOnly:
         from weather_radar.server import pointseries
         from weather_radar.lib import seriescache
         hit = {"type": "FeatureCollection", "features": [{"properties": {"time": 1, "temperature": 2}}]}
-        monkeypatch.setattr(pointseries, "_token", lambda kind, param: 5.0)
+        monkeypatch.setattr(pointseries, "_token", lambda kind, param, source=None: 5.0)
         monkeypatch.setattr(seriescache, "get", lambda path, token: hit)
         assert api.models("observation", "temperature", 47.1, -116.1, 3600, request=_Scoped()) == hit
         assert api.minutes("observation", "temperature", 47.1, -116.1, request=_Scoped()) == hit
@@ -535,7 +535,7 @@ class TestCacheOnly:
     def test_series_not_cached_is_not_computed(self, monkeypatch, api, no_compute):
         from weather_radar.server import pointseries
         from weather_radar.lib import seriescache
-        monkeypatch.setattr(pointseries, "_token", lambda kind, param: 5.0)
+        monkeypatch.setattr(pointseries, "_token", lambda kind, param, source=None: 5.0)
         monkeypatch.setattr(seriescache, "get", lambda path, token: None)
         for r in (api.models("observation", "temperature", 47.1, -116.1, 3600, request=_Scoped()),
                   api.minutes("observation", "temperature", 47.1, -116.1, request=_Scoped())):
@@ -543,23 +543,23 @@ class TestCacheOnly:
 
     def test_series_with_no_data_version_is_not_computed(self, monkeypatch, api, no_compute):
         from weather_radar.server import pointseries
-        monkeypatch.setattr(pointseries, "_token", lambda kind, param: None)
+        monkeypatch.setattr(pointseries, "_token", lambda kind, param, source=None: None)
         assert api.models("observation", "temperature", 47.1, -116.1, 0, request=_Scoped()).status_code == 503
 
     # The location page's outlook and now
     def test_outlook_from_the_cached_page(self, monkeypatch, api, no_compute):
         from weather_radar.server import locationcache
-        monkeypatch.setattr(locationcache, "cached_outlook", lambda lat, lon, tz: {"available": True, "z": tz})
+        monkeypatch.setattr(locationcache, "cached_outlook", lambda lat, lon, tz, source=None: {"available": True, "z": tz})
         assert api.outlook(47.1, -116.1, "America/Boise", request=_Scoped()) == {"available": True,
                                                                                  "z": "America/Boise"}
-        monkeypatch.setattr(locationcache, "cached_outlook", lambda lat, lon, tz: None)
+        monkeypatch.setattr(locationcache, "cached_outlook", lambda lat, lon, tz, source=None: None)
         assert api.outlook(47.1, -116.1, "America/Boise", request=_Scoped()).status_code == 503
 
     def test_now_from_the_caches(self, monkeypatch, api, no_compute):
         from weather_radar.server import locationcache
-        monkeypatch.setattr(locationcache, "cached_now", lambda lat, lon, tz: {"now": 1})
+        monkeypatch.setattr(locationcache, "cached_now", lambda lat, lon, tz, source=None: {"now": 1})
         assert api.now(47.1, -116.1, "", request=_Scoped()) == {"now": 1}
-        monkeypatch.setattr(locationcache, "cached_now", lambda lat, lon, tz: None)
+        monkeypatch.setattr(locationcache, "cached_now", lambda lat, lon, tz, source=None: None)
         assert api.now(47.1, -116.1, "", request=_Scoped()).status_code == 503
 
     # The map's area data
@@ -607,7 +607,7 @@ class TestCacheOnly:
                 yield b"F100"
                 yield b"F200"
 
-        def feed(model, lat, lon, width, height, kind, epochs):
+        def feed(model, lat, lon, width, height, kind, epochs, source=None):
             asked["epochs"] = list(epochs)
             return Feed()
 
@@ -665,7 +665,7 @@ class TestCacheOnly:
         monkeypatch.setattr(app, "location_page", _boom)
         seen = {}
 
-        def serve(lat, lon, zone, name, tz, theme):
+        def serve(lat, lon, zone, name, tz, theme, source=None):
             seen["zone"] = zone
             return "cached page"
 
@@ -673,7 +673,7 @@ class TestCacheOnly:
         req = _Scoped(cookies={app.TZ_COOKIE: "America/Denver"})
         assert app.location(47.1, -116.1, request=req) == "cached page"
         assert seen["zone"] == "America/Denver"
-        monkeypatch.setattr(locationcache, "serve_cached_only", lambda *a: None)
+        monkeypatch.setattr(locationcache, "serve_cached_only", lambda *a, **k: None)
         r = app.location(47.1, -116.1, request=_Scoped())
         assert r.status_code == 503
 
@@ -682,10 +682,10 @@ class TestCacheOnly:
         from weather_radar.lib import locationstore
         files = {("UTC",): {"html": "<p>", "outlook": {"available": True, "now": None}}}
         monkeypatch.setattr(locationcache, "server_zone", lambda: "UTC")
-        monkeypatch.setattr(locationstore, "dir_for", lambda lat, lon: "/d")
+        monkeypatch.setattr(locationstore, "dir_for", lambda lat, lon, source=None: "/d")
         monkeypatch.setattr(locationstore, "future_path", lambda d, z: (z,))
         monkeypatch.setattr(locationstore, "read_json", lambda path: files.get(path))
-        monkeypatch.setattr(locationcache, "now_for", lambda lat, lon, z, now, future: {"now": "N", "air": "A"})
+        monkeypatch.setattr(locationcache, "now_for", lambda lat, lon, z, now, future, source=None: {"now": "N", "air": "A"})
         assert locationcache._cached_future(1, 2, "America/Boise")[0] == "UTC"
         assert locationcache.cached_outlook(1, 2, "America/Boise") == {"available": True, "now": "N", "air": "A"}
         assert locationcache.cached_now(1, 2, None) == {"now": "N", "air": "A"}
@@ -719,7 +719,7 @@ class TestCacheOnlyEndToEnd:
         server.include_router(api.router, prefix="/api")
         monkeypatch.setattr(scope, "watch_state", lambda now=None: (frozenset([MAP]), frozenset()))
         monkeypatch.setattr(pointseries, "_compute", _boom)
-        monkeypatch.setattr(pointseries, "_token", lambda kind, param: 5.0)
+        monkeypatch.setattr(pointseries, "_token", lambda kind, param, source=None: 5.0)
         cache = {}
         monkeypatch.setattr(seriescache, "get", lambda path, token: cache.get("hit"))
         c = TestClient(server, raise_server_exceptions=True)

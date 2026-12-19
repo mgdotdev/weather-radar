@@ -323,6 +323,7 @@
     }
 
     function render(list) {
+      if (!list || !Array.isArray(list.urls)) return      // (not a watch list: never draw it as an empty one)
       destroyPreviews()
       rowsEl.innerHTML = ""
       const urls = (list && list.urls) || []
@@ -521,6 +522,11 @@
       evtSource = new EventSource("/api/admin/hotcache/stream");
       evtSource.addEventListener("watchlist", (e) => {
         try { render(JSON.parse(e.data)); setMsg(""); } catch (_) {}
+      });
+      // The server can't read the watch list right now (its cache writer is starting or restarting): keep what is
+      // shown and say so; the next "watchlist" event replaces it.
+      evtSource.addEventListener("unavailable", () => {
+        setMsg("The watch list is unavailable right now (the server's cache writer is restarting); retrying…", "err")
       });
       evtSource.onerror = () => {
         // Close this connection; decide whether to reconnect or bail to login.

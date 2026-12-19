@@ -78,8 +78,9 @@ def pass_log(monkeypatch):
     """Record what a builder pass does, in order, instead of doing it."""
     from weather_radar.server import pointseries
     log = []
-    monkeypatch.setattr(bundle, "build_for_url", lambda url: log.append(("build", url)) or True)
-    monkeypatch.setattr(pointseries, "warm_url", lambda url: log.append(("warm", url)))
+    monkeypatch.setattr(bundle, "build_for_url", lambda url, source=None: log.append(("build", url)) or True)
+    monkeypatch.setattr(pointseries, "warm_url", lambda url, all_models=False, sources=None:
+                        None if all_models else log.append(("warm", url)))   # (pins' location pages: test_location_prewarm)
     return log
 
 
@@ -139,13 +140,13 @@ class TestBuilderPass:
         from weather_radar.server import pointseries
         calls = []
 
-        def build(url):
+        def build(url, source=None):
             calls.append(url)
             if _model_of(url) == "dewpoint":
                 raise RuntimeError("no data for that")
             return True
         monkeypatch.setattr(bundle, "build_for_url", build)
-        monkeypatch.setattr(pointseries, "warm_url", lambda url: (_ for _ in ()).throw(RuntimeError("x")))
+        monkeypatch.setattr(pointseries, "warm_url", lambda url, all_models=False, sources=None: (_ for _ in ()).throw(RuntimeError("x")))
         _listing(monkeypatch, [MAP], every=[MAP])
         bundle._build_pass()
         assert [_model_of(u) for u in calls] == list(MODEL_CATALOG)           # all 17 were tried
@@ -222,7 +223,8 @@ class TestRealBundlesAreBuilt:
 
         monkeypatch.setattr(bundle, "BUNDLE_DIR", str(tmp_path / "bundles"))
         monkeypatch.setattr(bundlestore, "BUNDLE_ROOT", str(tmp_path / "bundles"))
-        monkeypatch.setattr(pointseries, "warm_url", lambda url: {})
+        monkeypatch.setenv("WR_FORECAST_SOURCES", "nbm")      # (these grids are the NBM's)
+        monkeypatch.setattr(pointseries, "warm_url", lambda url, all_models=False, sources=None: {})
         monkeypatch.setattr(nbm, "latest_cycle", lambda force=False: ("20261111", "12"))
         monkeypatch.setattr(nbm, "_published_hours", lambda d, c: list(range(1, 49)))
         monkeypatch.setattr(nbm, "grid_mtime", lambda attr: 1.0)

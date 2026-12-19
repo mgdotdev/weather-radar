@@ -22,7 +22,7 @@ def env(tmp_path, monkeypatch):
     import weather_radar.server.bundle as b
     import weather_radar.server.api.models as m
     monkeypatch.setattr(b, "BUNDLE_DIR", str(tmp_path))
-    monkeypatch.setattr(b, "_source_token", lambda model, kind: 700.0)
+    monkeypatch.setattr(b, "_source_token", lambda model, kind, source=None: 700.0)
     monkeypatch.setattr(b, "_aqi_token_in_use", lambda p: 700.0)
     monkeypatch.setattr(m, "_gzip_stream", lambda gen: gen)       # observe raw records
     # keep request-created layers out of these ordering tests
@@ -135,7 +135,7 @@ class TestSeriesStream:
         _store_hourly(b, "temperature", "observation", "degF")
 
         class Ens:
-            def __init__(self, area, model): pass
+            def __init__(self, area, model, source=None): pass
             def iter_points(self): return [_Point(0, events), _Point(1, events)]
         monkeypatch.setattr(m, "ENSEMBLE_KINDS", lambda: {"observation": Ens})
 

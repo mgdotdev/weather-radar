@@ -95,7 +95,7 @@ def _range_of(fit):
     return (fit["start"] if first_edge else -math.inf), (fit["end"] if last_edge else math.inf)
 
 
-def _windowed(kind, attribute, lat, lon, lo, hi):
+def _windowed(kind, attribute, lat, lon, lo, hi, source=None):
     """(samples, has data, how) from a fit of only the records around [lo, hi]; None when that can't stand in for
     the whole series here (an upsample is set, or the source can't be read that way), so the caller uses it."""
     from weather_radar.lib import interp
@@ -112,12 +112,15 @@ def _windowed(kind, attribute, lat, lon, lo, hi):
         samples = _blend_aqi(fit, lat, lon, _hours(lo, hi, start, end))
         has = any(sp is not None for sp in fit["splines"])
     else:
-        from weather_radar.lib import nbm
-        if interp.upsample_env(nbm.WR_NBM_UPSAMPLE) > 1:
+        from weather_radar.lib import source as forecast_sources
+        src = forecast_sources.get(source)
+        if not src.supports(attribute):
+            return [], False, {"from": "unsupported"}        # (the source has no such attribute: nothing to read)
+        if src.upsample() > 1:
             return None
         accumulate = kind == "accumulation"
         margin = NOW_ACCUM_MARGIN if accumulate else NOW_SPLINE_MARGIN
-        fit = nbm.fit_area(area, attribute, accumulate=accumulate, window=(lo, hi, margin))
+        fit = src.fit_area(area, attribute, accumulate=accumulate, window=(lo, hi, margin))
         if fit is None:
             return None
         start, end = _range_of(fit)
@@ -127,28 +130,28 @@ def _windowed(kind, attribute, lat, lon, lo, hi):
     return samples, has, ({"from": "grid"} if records is None else {"from": "records", "records": records})
 
 
-def _one(kind, attribute, lat, lon, lo, hi, current_only=False):
+def _one(kind, attribute, lat, lon, lo, hi, current_only=False, source=None):
     """(samples in [lo, hi], has data at all, how they were got) for one attribute. `current_only`: take a
     cached series only if it is of the CURRENT data (not the previous cycle's, which the cache keeps serving for
     a while after a new one lands), so "now" moves to new data as soon as it exists."""
     from weather_radar.lib import seriescache
     from weather_radar.server import pointseries
-    token = pointseries._token(kind, attribute)
+    token = pointseries._token(kind, attribute, source)
     if token is not None:
-        path = seriescache.path_for(kind, attribute, lat, lon, pointseries.OUTLOOK_STEP)
+        path = seriescache.path_for(kind, attribute, lat, lon, pointseries.OUTLOOK_STEP, source=source)
         hit = None if current_only and not seriescache.is_fresh(path, token) else seriescache.get(path, token)
         if hit is not None:
             pts = pointseries._points(hit, attribute)
             return [(t, v) for t, v in pts if lo <= t <= hi], bool(pts), {"from": "series-cache"}
-    got = _windowed(kind, attribute, lat, lon, lo, hi)
+    got = _windowed(kind, attribute, lat, lon, lo, hi, source)
     if got is not None:
         return got
-    pts = pointseries._points(pointseries.point_series(kind, attribute, lat, lon, pointseries.OUTLOOK_STEP),
+    pts = pointseries._points(pointseries.point_series(kind, attribute, lat, lon, pointseries.OUTLOOK_STEP, source),
                               attribute)
     return [(t, v) for t, v in pts if lo <= t <= hi], bool(pts), {"from": "whole-series"}
 
 
-def now_samples(lat, lon, now, fetch=None, hours=None, current_only=False):
+def now_samples(lat, lon, now, fetch=None, hours=None, current_only=False, source=None):
     """({attribute: [(t, value)]} over outlook.now_hours(now) (or `hours` = (lo, hi)), {attributes with any
     data}, {attribute: how}) for every attribute the outlook reads. One failing is logged and left out (as
     outlook_series does). `current_only`: see _one."""
@@ -156,7 +159,7 @@ def now_samples(lat, lon, now, fetch=None, hours=None, current_only=False):
     from weather_radar.lib import outlook
     from weather_radar.server.pointseries import OUTLOOK_SOURCES
     lo, hi = hours or outlook.now_hours(now)
-    fetch = fetch or (lambda *a: _one(*a, current_only=current_only))
+    fetch = fetch or (lambda *a: _one(*a, current_only=current_only, source=source))
 
     def run(item):
         name, (kind, attribute) = item
@@ -177,10 +180,10 @@ def now_samples(lat, lon, now, fetch=None, hours=None, current_only=False):
     return series, present, how
 
 
-def now_view(lat, lon, now, tz=None):
+def now_view(lat, lon, now, tz=None, source=None):
     """The /api/models/now answer: outlook.build_now from the samples, plus meta.sources (where each came from)."""
     from weather_radar.lib import outlook
-    series, present, how = now_samples(lat, lon, now)
+    series, present, how = now_samples(lat, lon, now, source=source)
     out = outlook.build_now(series, lat, lon, now, tz, present=present)
     out["meta"]["sources"] = how
     return out

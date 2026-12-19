@@ -91,3 +91,22 @@ def test_naqfc_cycle_probes_back_off_too(monkeypatch):
     aqi._PROBE_FAILED["at"] -= aqi._FAIL_RECHECK_SECONDS + 1
     monkeypatch.setattr(aqi, "_probe_latest_cycle", lambda: calls.append(1) or ("20261208", "06"))
     assert aqi._latest_cycle() == ("20261208", "06") and aqi._PROBE_FAILED["at"] is None
+
+
+def test_an_unreachable_bucket_stops_the_probe_at_once(monkeypatch):
+    """Every hour is a run now: probing each of them (two days' worth) after the bucket has already failed would
+    take minutes of retries. The first unreachable answer ends the lookup, and the cycle in use stays."""
+    monkeypatch.setattr(nbm, "_CYCLE_CACHE", {"resolved": ("20261208", "06"), "at": 0.0, "ttl": None, "failed_at": None})
+    calls = []
+    monkeypatch.setattr(nbm, "_cycle_available", lambda day, cc: calls.append((day, cc)) or None)
+    assert nbm.latest_cycle() == ("20261208", "06")
+    assert len(calls) == 1
+
+
+def test_the_real_check_tells_unreachable_from_missing(monkeypatch):
+    monkeypatch.setattr(nbm, "_http_fetch", lambda url, rng=None, timeout=60: ("error", None))
+    assert nbm._cycle_available("20261208", "06") is None
+    monkeypatch.setattr(nbm, "_http_fetch", lambda url, rng=None, timeout=60: ("missing", None))
+    assert nbm._cycle_available("20261208", "06") is False
+    monkeypatch.setattr(nbm, "_http_fetch", lambda url, rng=None, timeout=60: ("ok", b"1:0:"))
+    assert nbm._cycle_available("20261208", "06") is True

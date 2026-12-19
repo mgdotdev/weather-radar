@@ -7,7 +7,8 @@ NOAA forecasting models are free to the public. In an attempt to democratize
 the public's access to that data, *their* data, this repository serves NOAA's
 National Blend of Models (NBM) forecast grids and the NAQFC air-quality forecast
 from a local api and map, with the caching and interpolation methods needed to
-use that data across time and space (any time step, any area).
+use that data across time and space (any time step, any area). ECMWF's IFS (the
+"European model") open data can be used instead (an admin setting).
 
 Layers: temperature, dewpoint, apparent temperature, relative humidity, wind
 speed and gust, wind as moving arrows (speed and direction), sky cover,
@@ -129,10 +130,38 @@ Then open `/admin`, sign in with your admin password, and mint an access token.
   and its values are kept as float32 in a `.f32` file beside the GRIB that every worker
   memory-maps: a worker holds only the pages of the cells it reads (about 0.1-0.2 GB per worker, plus
   shared, reclaimable file cache), and the next worker or restart doesn't decode again. That costs
-  disk: ~1.6 GB per NBM element for the latest cycle (~6.5 GB for the four wind elements) and ~0.4 GB
+  disk: ~1.6 GB per NBM element for each run kept (~6.5 GB for the four wind elements; the newest run, the
+  one before it and the one carrying it on past its end are kept, older ones deleted; NBM publishes a new run
+  every hour and the app uses each one) and ~0.4 GB
   per NAQFC cycle and pollutant (the current cycle and the prior one are both kept). Decoded files of
   an older cycle are deleted as the new cycle's are written. Set `WR_DECODED_STORE=0` to skip the files
   and keep frames in memory instead (half the old size, still large).
+- **NBM runs:** NOAA publishes an NBM run every hour (each about 45-70 minutes after its time, reaching about as
+  far as the 00/06/12/18 UTC run before it), and the app uses each one as soon as its upload is finished. The
+  forecast is the newest run for as far as each element goes, then the newest older run that reaches further
+  (usually an hour or so more); accumulations stay continuous across the join. A new run every hour also means the
+  hot cache rebuilds every hour.
+- **Forecast sources:** one forecast source (weather model) is active for the whole app: every page and
+  `/api/models/...` endpoint uses it, and none takes a parameter for it. An admin picks it at `/admin/settings`
+  (saved in `weather-radar-settings.json` beside the token store, and in force in every worker at once); until
+  then it is `WR_FORECAST_SOURCE` (default `nbm`). The map's layer dropdown lists only the layers the active
+  source has, and the location page's footnote names it. ECMWF's IFS open data ([data.ecmwf.int](https://data.ecmwf.int/forecasts), CC BY 4.0) is a
+  global 0.25° grid every 3 h to 144 h, then every 6 h to 360 h for the 00/12 UTC cycles. When the newest cycle is
+  a short one (06/18 UTC), the forecast is that cycle for as far as it goes and the newest complete 00/12 UTC cycle
+  after it (to +360 h), so every hour comes from the latest data there is for it; precipitation and snow totals
+  stay continuous across the seam. It serves
+  temperature, dewpoint, relative humidity (from the two), wind speed and vectors, sky cover, precipitation and
+  snowfall. It has no visibility, apparent temperature or gusts. Its snowfall is water equivalent, shown as depth
+  at `WR_IFS_SNOW_RATIO` (default 10:1). Air quality is NAQFC under either source. The hot cache builds the active
+  source only; after a switch it builds the watched URLs for the new one on its next pass (the first time, after
+  downloading that source's forecast), so pages are slower until then. Tick **Keep all sources hot** on
+  `/admin/settings` to have it keep every enabled source built (the shown one first in each pass), so a switch is
+  instant, at about twice the build work and disk. `WR_FORECAST_SOURCES=nbm` removes the IFS
+  from the choices. An IFS record is
+  ~4.3 MB on disk with its decoded `.f32` (global grid), and the source reads seven of them (`2t`, `2d`, `10u`,
+  `10v`, `tcc`, `tp`, `sf`) at about 85 steps (a 00/12 UTC cycle, or a 06/18 UTC one carried on by the one
+  before): about 2.6 GB under `CACHE_DIR/weather-radar-ifs`, older cycles' files deleted as the new ones are
+  written.
 - **Reverse proxy:** the app speaks plain HTTP on 8000 with no TLS of its own.
   Put it behind a reverse proxy to terminate HTTPS. No WebSocket support is
   needed (streams use chunked HTTP responses).
@@ -308,9 +337,15 @@ Key environment variables (see `.env.example` for the full list):
 | `WR_ADMIN_PASSWORD_HASH` | scrypt hash gating the `/admin` token-management page. |
 | `WR_ADMIN_SECRET` | Stable key signing admin sessions (survives restarts). |
 | `WR_WORKERS` | uvicorn worker count. |
-| `NBM_CYCLE_PENDING_RECHECK_SECONDS` / `NBM_CYCLE_SETTLE_SECONDS` | A new NBM cycle is only used once NOAA has finished uploading it (as many hours, as far out, as the one in use); until then it is looked at every 60 s, and used anyway after 1800 s. |
+| `NBM_CYCLE_RECHECK_SECONDS` | How often a new NBM run is looked for (default `300`). NOAA publishes a run every hour, ~45-70 min after its time. |
+| `NBM_CYCLE_PENDING_RECHECK_SECONDS` / `NBM_CYCLE_SETTLE_SECONDS` | A new NBM run is only used once NOAA has finished uploading it (as many hours, as far out, as the same hour's run a day earlier: runs of one hour share a schedule); until then it is looked at every 60 s, and used anyway after 1800 s. |
+| `NBM_PRUNE_GRACE_SECONDS` | The files (GRIB and decoded) of NBM runs no longer read are deleted, except runs started within this long before the newest, which a worker may still be on (default `3600`: the run before the newest). |
 | `WR_OPEN_FILES` | Soft open-file limit each process raises itself to, up to the hard limit (default `65536`). Every memory-mapped decoded frame holds a file descriptor, and a worker maps thousands; past the limit every file open fails. If descriptors still run low, frames are read into memory instead of mapped (logged once a minute). `docker-compose.yml` sets `ulimits.nofile` to match. |
 | `WR_LOCATION_DEFAULT_TZ` | IANA time zone (e.g. `America/Los_Angeles`) the hot location pages are built for before any viewer asks. Default: the server's own zone (`TZ`, `/etc/localtime`), else UTC. |
+| `WR_FORECAST_SOURCE` | Forecast source the app uses until an admin chooses one at `/admin/settings` (the saved choice wins): `nbm` (default) or `ifs`. |
+| `WR_FORECAST_SOURCES` | Comma-separated sources `/admin/settings` offers (default every one). |
+| `WR_IFS_SNOW_RATIO` | IFS publishes snowfall as water equivalent; its snowfall layers show depth at this snow-to-water ratio (default `10`). |
+| `WR_IFS_UPSAMPLE` | Spatial densifying factor for the 0.25° IFS grid (default `4`). |
 | `WR_DECODED_STORE` | `0` keeps decoded forecast frames (NBM and NAQFC) in each worker's memory (as float32) instead of the shared memory-mapped files below. |
 | `CACHE_DIR` / `WR_AUTH_DIR` / `LOG_DIR` | State locations (default `/data`). |
 

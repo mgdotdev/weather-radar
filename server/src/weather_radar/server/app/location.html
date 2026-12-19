@@ -31,7 +31,9 @@
     header .sub { color: var(--muted); font-size: 13px; flex: 1 1 auto; }
     /* inside a frame (Home Assistant, the map's window): the host already has its own bar and notch room, so no
        top gap of ours at any width, and no safe-area inset (some app webviews report the device's, not the frame's) */
-    .framed header { padding: 10px 0 2px; }
+    /* ... and the host may put its own close button over the frame's top-right corner (the map's page window
+       does: 32 px, 8 px in), so the header keeps clear of it: nothing of ours goes under it */
+    .framed header { padding: 10px 44px 2px 0; }
     h2 { font-size: 15px; margin: 26px 0 10px; font-weight: 700; letter-spacing: 0.01em; }
     .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
     .msg { color: var(--muted); font-size: 14px; padding: 28px 0; }
@@ -134,7 +136,7 @@
     @media (max-width: 600px) {
       .wrap { padding: 0 max(12px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
       header { padding: max(6px, env(safe-area-inset-top)) 0 2px; }
-      .framed header { padding: 8px 0 2px; }
+      .framed header { padding: 8px 36px 2px 0; }
       header h1 { font-size: 28px; overflow-wrap: anywhere; }
       h2 { margin: 20px 0 8px; }
       .card { border-radius: 12px; }
@@ -233,6 +235,12 @@
 
     const LAT = {{starting_latitude}};
     const LON = {{starting_longitude}};
+    // The forecast source the numbers come from (the app's active one), for the footnote's attribution.
+    const SOURCE = {{current_source}};
+    const SOURCE_NOTE = {
+      nbm: "Forecast values are from NOAA's National Blend of Models",
+      ifs: "Forecast values are from ECMWF's IFS open data (CC BY 4.0; snowfall as water equivalent times a snow ratio)",
+    };
     const LOCATION_NAME = {{location_name}};
     const TZ_PARAM = {{time_zone}};
     const THEME = {{theme}};
@@ -540,7 +548,7 @@
       const missing = [...new Set(d.meta.missing.map((k) => names[k] || k))];
       const root = document.getElementById("footnote");
       root.replaceChildren(...[
-        h("div", { text: "Forecast values are from NOAA's National Blend of Models, air quality from NOAA's NAQFC. Conditions and \"worth knowing\" items are worked out from those numbers (amounts, temperatures, wind, visibility); the data has no chance-of-precipitation or thunderstorm information, so none is shown." }),
+        h("div", { text: (SOURCE_NOTE[SOURCE.name] || "Forecast values are from " + SOURCE.label) + ", air quality from NOAA's NAQFC. Conditions and \"worth knowing\" items are worked out from those numbers (amounts, temperatures, wind, visibility); the data has no chance-of-precipitation or thunderstorm information, so none is shown." }),
         h("div", {}, "This isn't an official forecast. For watches and warnings, see ", h("a", { href: "https://www.weather.gov", rel: "noopener", text: "weather.gov" }), "."),
         missing.length ? h("div", { text: `No data here for: ${missing.join(", ")}.` }) : null,
         h("div", { text: `Days are cut in ${d.meta.tz.replace(/_/g, " ")} time. Updated ${at(fmt.full, d.meta.generated)}.` })].filter(Boolean));
@@ -591,7 +599,7 @@
       const content = document.getElementById("content");
       if (!data.available) {
         msg.hidden = false; msg.className = "msg";
-        msg.textContent = "There's no forecast data for this location. It may be outside the area the National Blend of Models covers, or the data is still loading.";
+        msg.textContent = "There's no forecast data for this location. It may be outside the area the forecast source covers, or the data is still loading.";
         content.hidden = true;
         return;
       }

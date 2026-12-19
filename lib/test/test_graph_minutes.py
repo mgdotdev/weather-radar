@@ -82,13 +82,13 @@ def test_it_is_cached_apart_from_a_60_second_point_series(monkeypatch, tmp_path)
     assert seriescache.path_for("observation:minutes", "temperature", LAT, LON, 60) != \
         seriescache.path_for("observation", "temperature", LAT, LON, 60)
     calls = []
-    monkeypatch.setattr(pointseries, "_token", lambda kind, param: 5.0)
+    monkeypatch.setattr(pointseries, "_token", lambda kind, param, source=None: 5.0)
     monkeypatch.setattr(api, "_minute_series", lambda *a: calls.append(a) or {"uom": "x", "start": 1, "step": 60, "values": [1.0]})
     monkeypatch.setattr(pointseries, "_store_in_background",
                         lambda path, data, token, managed=False: seriescache.save(path, seriescache.pack(data, token), token))
     first = api.minutes("observation", "temperature", LAT, LON)
     second = api.minutes("observation", "temperature", LAT, LON)
-    assert first == second and calls == [("observation", "temperature", LAT, LON)]       # (the second: a file read)
+    assert first == second and calls == [("observation", "temperature", LAT, LON, "nbm")]   # (the second: a file read)
 
 
 # --- the page ----------------------------------------------------------------------------------------------------

@@ -36,14 +36,19 @@ MAX_ZONES = int(os.environ.get("WR_LOCATION_MAX_ZONES", "8"))     # (zones are a
 _ZONES_LOCK = threading.Lock()
 
 
-def point_key(lat, lon):
-    """The directory name for a point: its coordinates to 6 decimals (as the map's location links write them)."""
+def point_key(lat, lon, tag=""):
+    """The directory name for a point: its coordinates to 6 decimals (as the map's location links write them), and
+    for a forecast source other than the NBM that source's cache tag (each source has its own page for a point)."""
     sig = "%.6f,%.6f" % (round(float(lat), 6), round(float(lon), 6))
+    if tag:
+        sig += "|s:" + tag
     return hashlib.sha256(sig.encode()).hexdigest()[:20]
 
 
-def dir_for(lat, lon, root=None):
-    return os.path.join(root or LOCATION_ROOT, point_key(lat, lon))
+def dir_for(lat, lon, root=None, source=None):
+    """The directory of a hot point's files in forecast source `source` (None: the default source)."""
+    from . import source as forecast_sources
+    return os.path.join(root or LOCATION_ROOT, point_key(lat, lon, forecast_sources.tag_for(source)))
 
 
 def future_path(dirpath, zone):

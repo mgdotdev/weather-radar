@@ -48,6 +48,68 @@ def _authorize(request: Request):
         )
 
 
+# --- App settings (/admin/settings) ----------------------------------------------------------------------------
+
+def _settings_view():
+    from weather_radar.lib import settings, source as forecast_sources
+    saved = settings.get(forecast_sources.SETTING)
+    return {"forecast_source": {
+        "value": forecast_sources.active_name(),
+        "saved": saved,                                            # (None: never chosen here)
+        "default": forecast_sources.env_default_name(),            # (what applies without a choice)
+        "options": [{"name": s.name, "label": s.label, "description": s.description,
+                     "attributes": sorted(s.attributes())} for s in forecast_sources.all_sources()],
+    }, "keep_all_sources_hot": {
+        "value": forecast_sources.keep_all_hot(),
+        "saved": settings.get(forecast_sources.SETTING_ALL_HOT),
+        "default": False,
+        "hot": forecast_sources.hot_names(),                       # (what the hot cache builds, in order)
+    }}
+
+
+@router.get("/settings", response_class=JSONResponse)
+def settings_get(request: Request):
+    """The app settings: for each, the value in force, what is saved (None: not set here) and the default."""
+    _authorize(request)
+    return _settings_view()
+
+
+class SettingsBody(BaseModel):
+    # The forecast source every page and request uses ("nbm", "ifs", ...); null clears the choice, so
+    # WR_FORECAST_SOURCE applies again. Omitted: unchanged.
+    forecast_source: Optional[str] = None
+    # Keep every enabled source built in the hot cache, not just the active one. Omitted: unchanged.
+    keep_all_sources_hot: Optional[bool] = None
+    clear: Optional[list] = None          # names of settings to clear
+
+
+@router.put("/settings", response_class=JSONResponse)
+def settings_put(request: Request, body: SettingsBody):
+    """Change settings. Takes effect at once in every worker; the hot cache builds for the new forecast source on its
+    next pass (the pages read it on their next request)."""
+    _authorize(request)
+    from weather_radar.lib import source as forecast_sources
+    clear = set(body.clear or ())
+    unknown = clear - {"forecast_source", "keep_all_sources_hot"}
+    if unknown:
+        raise HTTPException(status_code=400, detail="unknown setting(s): %s" % ", ".join(sorted(unknown)))
+    try:
+        if "forecast_source" in clear:
+            forecast_sources.set_active(None)
+        elif body.forecast_source is not None:
+            forecast_sources.set_active(body.forecast_source)
+        if "keep_all_sources_hot" in clear:
+            forecast_sources.set_keep_all_hot(None)
+        elif body.keep_all_sources_hot is not None:
+            forecast_sources.set_keep_all_hot(body.keep_all_sources_hot)
+    except forecast_sources.UnknownSource as e:
+        raise HTTPException(status_code=400, detail="unknown forecast source %r (one of: %s)"
+                            % (str(e), ", ".join(forecast_sources.names())))
+    except OSError as e:
+        raise HTTPException(status_code=500, detail="could not save the settings: %s" % e)
+    return _settings_view()
+
+
 class ClearBody(BaseModel):
     # Which computed caches to empty (default: all of them; see weather_radar.lib.cacheclear).
     caches: Optional[list] = None
@@ -118,7 +180,10 @@ def hotcache_stream(request: Request):
             now = _time.time()
             if payload != last:
                 last = payload
-                yield "event: watchlist\ndata: " + payload + "\n\n"
+                # The watch list can't be read right now (the writer is starting or restarting): say so as its own
+                # event, so the page keeps the list it has instead of drawing an empty one.
+                event = "unavailable" if "error" in snap else "watchlist"
+                yield "event: " + event + "\ndata: " + payload + "\n\n"
                 last_keepalive = now
             elif now - last_keepalive >= 15:
                 yield ": keepalive\n\n"

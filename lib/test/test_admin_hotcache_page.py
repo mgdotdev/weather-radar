@@ -149,3 +149,50 @@ class TestEveryModelCheckbox:
         _add(pg, MAP, ticked=True); _add(pg, GRAPH)
         _row(pg, "temperature").locator("input.everyModel").uncheck()
         assert pg.errors == []
+
+
+class TestWatchListUnavailable:
+    """The page asked a worker that can't reach the cache writer right now (it is starting or restarting): the list
+    already shown stays, with a message, and is never replaced by "No URLs are being kept hot yet"."""
+
+    @pytest.mark.parametrize("event", ["unavailable", "watchlist"])     # (the stream's event; also an old server's)
+    def test_the_list_stays_and_a_message_says_why(self, admin_html, event):
+        wl = hotcache.WatchList()
+        wl.watch(MAP)
+        listed = json.loads(wl.list_watched())
+        gets = []
+        with pw.sync_playwright() as p:
+            try:
+                browser = p.chromium.launch(args=["--no-sandbox"])
+            except Exception as e:
+                pytest.skip(f"no Chromium: {e}")
+            ctx = browser.new_context(viewport={"width": 1300, "height": 900})
+
+            def api(route):
+                req = route.request
+                if req.url.endswith("/stream"):
+                    body = ("retry: 60000\n\n"
+                            "event: watchlist\ndata: " + json.dumps(listed) + "\n\n"
+                            "event: " + event + "\ndata: " + json.dumps({"error": "hot cache unavailable"}) + "\n\n")
+                    return route.fulfill(content_type="text/event-stream", body=body)
+                gets.append(1)
+                if len(gets) == 1:
+                    return route.fulfill(content_type="application/json", body=json.dumps(listed))
+                return route.fulfill(status=503, content_type="application/json",
+                                     body=json.dumps({"detail": "hot-cache unavailable"}))
+
+            ctx.route(re.compile(r".*/api/admin/hotcache.*"), api)
+            ctx.route(re.compile(r".*(tile|openstreetmap).*"), lambda r: r.fulfill(status=404, body=""))
+            ctx.route(ORIGIN + "/admin/hotcache", lambda r: r.fulfill(content_type="text/html", body=admin_html))
+            pg = ctx.new_page()
+            errors = []
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            pg.goto(ORIGIN + "/admin/hotcache", wait_until="load")
+            pg.wait_for_selector(f"#rows a[href='{MAP}']")
+            pg.wait_for_function("() => (document.getElementById('msg').textContent || '').length > 0", timeout=10000)
+            pg.wait_for_timeout(500)
+            assert pg.locator(f"#rows a[href='{MAP}']").count() == 1
+            assert "No URLs" not in pg.inner_text("#rows")
+            assert "unavailable" in pg.inner_text("#msg").lower()
+            assert errors == []
+            browser.close()

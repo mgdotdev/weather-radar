@@ -1125,6 +1125,26 @@ class TestPinModal:
         assert opened == [] and len(pg.context.pages) == 1
         assert errors == []
 
+    @pytest.mark.parametrize("viewport", [{"width": 1400, "height": 900}, {"width": 390, "height": 800}])
+    def test_nothing_in_the_location_pages_header_is_under_the_close_button(self, page, viewport):
+        """The window's close button sits over the frame's top-right corner: the location page's header (its title
+        and coordinates) keeps clear of it, wide or narrow."""
+        pg, errors, _ = page
+        pg.set_viewport_size(viewport)
+        self._open(pg, self.LOCATION_BTN)
+        frame = pg.frame_locator("#pageModalFrame")
+        frame.locator("#title").wait_for(state="visible", timeout=30000)
+        close = pg.locator("#pageModalClose").bounding_box()
+        for sel in ("#title", "#subtitle"):
+            box = frame.locator(sel).bounding_box()           # (page coordinates, frame offset included)
+            overlap = not (box["x"] >= close["x"] + close["width"] or box["x"] + box["width"] <= close["x"]
+                           or box["y"] >= close["y"] + close["height"] or box["y"] + box["height"] <= close["y"])
+            assert not overlap, (sel, box, close)
+        # and the close button is what a click there reaches (it is above the frame)
+        cx, cy = close["x"] + close["width"] / 2, close["y"] + close["height"] / 2
+        assert pg.evaluate(f"document.elementFromPoint({cx}, {cy}).id") == "pageModalClose"
+        assert errors == []
+
     def test_the_graph_is_titled_for_its_pin_and_the_page_really_loads_in_the_frame(self, page):
         pg, _, _ = page
         self._open(pg, self.GRAPH_BTN)

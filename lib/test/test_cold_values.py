@@ -55,7 +55,7 @@ def test_the_graph_still_never_shows_a_negative_amount(attr):
 
 def _sampler(monkeypatch, attr, values):
     ens = _ensemble(attr, values)
-    monkeypatch.setattr(api, "ENSEMBLE_KINDS", lambda: {"observation": lambda area, a: ens, "accumulation": lambda area, a: ens})
+    monkeypatch.setattr(api, "ENSEMBLE_KINDS", lambda: {"observation": lambda area, a, source=None: ens, "accumulation": lambda area, a, source=None: ens})
     return api._point_sampler("observation", attr, MapCoordinate(47.1, -116.0))
 
 

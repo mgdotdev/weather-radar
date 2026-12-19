@@ -170,9 +170,11 @@ class NBMObservationEnsemble:
 
     _accumulate = False
 
-    def __init__(self, area, attribute):
+    def __init__(self, area, attribute, source=None):
+        from .. import source as sources
         self.area = area
         self.attribute = attribute
+        self.source = source if source is not None else sources.get()    # (None: the default source)
         self._fit = None
         self._models = None
         self._fit_done = False
@@ -181,14 +183,13 @@ class NBMObservationEnsemble:
         if self._fit_done:
             return
         self._fit_done = True
-        from .. import nbm
-        fit = nbm.fit_area_dense(self.area, self.attribute,
-                                 accumulate=self._accumulate)
+        fit = self.source.fit_area_dense(self.area, self.attribute,
+                                         accumulate=self._accumulate)
         self._fit = fit
         self._models = {}
         if fit is None:
             return
-        src_mtime = nbm.grid_mtime(self.attribute)
+        src_mtime = self.source.grid_mtime(self.attribute)
         for center, spline in zip(fit["points"], fit["splines"]):
             m = NBMPointModel(center, spline, fit["start"], fit["end"],
                                 fit["units"], fit["nonneg"], self.attribute,
@@ -269,11 +270,13 @@ class NBMVectorEnsemble:
     them all, so a block's position always means the same thing. `value_range()` is of the vector's
     MAGNITUDE (the wind speed)."""
 
-    def __init__(self, area, attribute):
-        from .. import nbm
+    def __init__(self, area, attribute, source=None):
+        from .. import source as sources
         self.area = area
         self.attribute = attribute
-        self._parts = [NBMObservationEnsemble(area, c) for c in nbm.VECTORS.get(attribute, ())]
+        self.source = source if source is not None else sources.get()
+        self._parts = [NBMObservationEnsemble(area, c, self.source)
+                       for c in self.source.vectors().get(attribute, ())]
         self._models = None
         self._n = 0
 
@@ -283,18 +286,18 @@ class NBMVectorEnsemble:
         return (round(c.lat, 6), round(c.lon, 6))
 
     def _ensure(self):
-        from .. import nbm
         if self._models is not None:
             return
         self._models = []
         self.components = 0
-        if len(self._parts) < nbm.VECTOR_REQUIRED:
+        required = self.source.vector_required()
+        if len(self._parts) < required:
             return
         # Every component by location. The east and north parts must both be there; an extra (the
         # gust) is used only if it has data at all.
         by_part = [{self._key(m): m for m in part.iter_points()} for part in self._parts]
-        extras = by_part[nbm.VECTOR_REQUIRED:]
-        used = by_part[:nbm.VECTOR_REQUIRED] + (extras if all(extras) else [])
+        extras = by_part[required:]
+        used = by_part[:required] + (extras if all(extras) else [])
         # A point is kept only if every component used has it.
         keys = [k for k in used[0] if all(k in d for d in used[1:])]
         if not keys:

@@ -38,7 +38,7 @@ def client(monkeypatch):
     _VAL = {"temperature": 50.0, "relative-humidity": 70.0,
             "quantitative-precipitation": 0.25}
 
-    def fake_sampler(kind, param, coord):
+    def fake_sampler(kind, param, coord, source=None):
         if param == "wind-gust":
             return None  # source has no data for this attribute
         val = _VAL.get(param, 1.0)
@@ -126,3 +126,39 @@ class TestPointSummary:
         hourly = r.json()["hourly"]
         # 1h / 600s step -> at most 7 samples (0,600,...,3600).
         assert 1 <= len(hourly) <= 7
+
+
+def test_real_sampler_gives_values_not_nulls(monkeypatch):
+    """Through the REAL _point_sampler and ensemble (only the forecast source is a stand-in): its forecast bounds
+    are timezone-aware, so the endpoint must sample at an aware "now" (a naive one made every value null)."""
+    import time
+    from scipy.interpolate import CubicSpline
+    from weather_radar.lib import source as sources
+    from weather_radar.lib.area import MapCoordinate
+
+    t0 = time.time() - 3600
+
+    class Flat(sources.ForecastSource):
+        name = "flat"
+
+        def attributes(self):
+            return frozenset({"temperature"})
+
+        def fit_area_dense(self, area, attribute, accumulate=False, upsample=None):
+            if attribute != "temperature":
+                return None
+            sp = CubicSpline([t0, t0 + 3600, t0 + 7 * 3600], [41.0, 41.0, 41.0])
+            return {"start": int(t0), "end": int(t0 + 7 * 3600), "points": [MapCoordinate(47.0, -116.0)],
+                    "splines": [sp], "units": "degF", "nonneg": False}
+
+        def grid_mtime(self, attribute):
+            return 0.0
+
+    monkeypatch.setattr(models_mod.forecast_sources, "get", lambda name=None: Flat())
+    app = FastAPI()
+    app.include_router(models_mod.router, prefix="/api")
+    body = TestClient(app).get("/api/models/point", params={"lat": 47.0, "lon": -116.0, "hours": 2,
+                                                             "attrs": "temperature"}).json()
+    assert body["current"]["temperature"] == {"value": pytest.approx(41.0), "uom": "degF"}
+    assert body["hourly"] and all(h["values"]["temperature"]["value"] == pytest.approx(41.0) for h in body["hourly"])
+    assert body["meta"]["window"]["start"] is not None

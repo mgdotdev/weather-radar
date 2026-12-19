@@ -57,6 +57,7 @@ PREVIEW_MAIN_HTML = os.path.join(HERE, "preview_main.html")
 ADMIN_HTML = os.path.join(HERE, "admin.html")
 ADMIN_INDEX_HTML = os.path.join(HERE, "admin_index.html")
 TOKENS_HTML = os.path.join(HERE, "tokens.html")
+SETTINGS_HTML = os.path.join(HERE, "settings.html")
 NOT_AUTHORIZED_HTML = os.path.join(HERE, "not_authorized.html")
 LOGIN_HTML = os.path.join(HERE, "login.html")
 
@@ -302,6 +303,25 @@ def _profile(model):
 DEFAULT_PROFILE = {"kind": _OBSERVATION, "label": "Value", "render": _RENDER_HEATMAP, **_DEFAULT_STYLE}
 
 
+# --- The forecast source (weather model) on the pages ---------------------------------------------------------
+# One source is active for the whole app (an admin setting, /admin/settings; see weather_radar.lib.source). Pages
+# never choose it: the map's layer dropdown just lists what the active source serves.
+
+def _source_info(source=None):
+    """{name, label} of a forecast source (None: the active one), for a page's attribution."""
+    from weather_radar.lib import source as forecast_sources
+    src = forecast_sources.get(source)
+    return {"name": src.name, "label": src.label}
+
+
+def catalog_keys_for(source=None):
+    """The dropdown keys (MODEL_CATALOG, in its order) `source` (None: the active one) can serve. Air quality is its
+    own data path and is offered under every source."""
+    from weather_radar.lib import source as forecast_sources
+    src = forecast_sources.get(source)
+    return [key for key, (kind, _label, attr) in MODEL_CATALOG.items() if kind == _AQI or src.supports(attr)]
+
+
 
 @router.get("/", response_class=HTMLResponse)
 def root(request: Request):
@@ -327,10 +347,16 @@ def map(model: str, width: float = _DEFAULT_WIDTH, height: float = _DEFAULT_HEIG
         lat: float = _DEFAULT_LAT, lon: float = _DEFAULT_LON, dt: int = _DEFAULT_DT,
         kind: str = None, step: float = None, speed: float = 1.0, render: str = None,
         request: Request = None):
+    # The layer dropdown offers only what the active forecast source serves, and a layer it doesn't serve sends
+    # the page to one it does.
+    keys = catalog_keys_for()
     # A token pinned to a hot-cache URL (see weather_radar.server.scope) gets the map locked: the page
     # can't pan, zoom, pick another area or change the pins (the server refuses their data anyway).
     from weather_radar.server import scope
     locked = request is not None and scope.request_is_pinned(request)
+    if model in MODEL_CATALOG and model not in keys and keys and not locked and request is not None:
+        url = request.url
+        return RedirectResponse(str(url.replace(path="/map/models/%s/" % quote(keys[0], safe=""))), status_code=302)
     # Model names are kebab-case end-to-end (URL, GeoJSON property key, API
     # params), so nothing here needs to convert.
     cfg = _model_config(model, kind=kind, step=step, render=render)
@@ -342,9 +368,9 @@ def map(model: str, width: float = _DEFAULT_WIDTH, height: float = _DEFAULT_HEIG
     # Options for the in-legend model selector: every supported NOAA layer and
     # its friendly label. (Kind is derived per-model, so it isn't separately
     # user-selectable.)
+    shown = keys + ([model] if model in MODEL_CATALOG and model not in keys else [])   # (a pinned map's own layer)
     model_options = [
-        {"value": key, "label": label}
-        for key, (_kind, label, _attr) in MODEL_CATALOG.items()
+        {"value": key, "label": MODEL_CATALOG[key][1]} for key in shown
     ]
     with open(MAP_HTML) as f:
         template = Template(f.read())
@@ -439,6 +465,16 @@ def admin_hotcache(request: Request):
     if not _admin_authed(request):
         return _admin_login_redirect(request)
     with open(ADMIN_HTML) as f:
+        return HTMLResponse(f.read())
+
+
+@router.get("/admin/settings", response_class=HTMLResponse)
+def admin_settings(request: Request):
+    """Serve the app-settings page (the forecast source, ...) — GATED by the admin session. Its API calls
+    (/api/admin/settings) are independently authorized too."""
+    if not _admin_authed(request):
+        return _admin_login_redirect(request)
+    with open(SETTINGS_HTML) as f:
         return HTMLResponse(f.read())
 
 
@@ -624,13 +660,14 @@ def forecast(model: str, lat: float, lon: float, days: int = 0, name: str = None
 TZ_COOKIE = "wr_tz"           # the viewer's time zone, remembered by the location page (see locationcache)
 
 
-def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null", name=None, ssr=None):
+def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null", name=None, ssr=None, source=None):
     """The location page's HTML with each value given as a JavaScript literal (see script_json): the place's
     name, the tz= override, the theme, and the forecast embedded in it (or null: the page fetches it).
 
     `name` (text) titles the page. `ssr`: markup already rendered for the page's top (see locationssr), as
     {"hero", "notable", "daily", "air_hidden" (the attribute text), "title_text", "head_title"}: what the hot pages'
-    builder leaves as slots for each request to fill. Without it the page renders them itself."""
+    builder leaves as slots for each request to fill. Without it the page renders them itself. `source`: the
+    forecast source its numbers come from (None: the active one), named in the page's footnote."""
     from html import escape
     from weather_radar.server.locationssr import to_fixed
     titled = name or ""
@@ -654,6 +691,7 @@ def location_page(lat, lon, name_js, tz_js, theme_js, embedded_js="null", name=N
         "title_text": ssr["title_text"] if ssr else escape(titled or "Location overview"),
         "head_title": ssr["head_title"] if ssr else escape((titled + " — " if titled else "") + "Location overview"),
         "subtitle": f"{to_fixed(float(lat), 4)}, {to_fixed(float(lon), 4)}",
+        "current_source": script_json(_source_info(source)),
     })
 
 
@@ -668,6 +706,8 @@ def location(lat: float, lon: float, name: str = None, tz: str = None, theme: st
     forecast already in it and "now" filled in (see weather_radar.server.locationcache), for the viewer's zone:
     `tz`, else the one the page remembered in a cookie. Sample-data requests (fixture=1) never are."""
     theme = theme if theme in ("light", "dark") else "auto"
+    from weather_radar.lib import source as forecast_sources
+    source = forecast_sources.active_name()
     fixture = request is not None and request.query_params.get("fixture") == "1"
     from urllib.parse import unquote
     zone = tz or (unquote(request.cookies.get(TZ_COOKIE) or "") or None if request is not None else None)
@@ -676,7 +716,7 @@ def location(lat: float, lon: float, name: str = None, tz: str = None, theme: st
         # A pinned token: the cached page only (in the viewer's zone if kept, else the server's), never the
         # uncached page (which computes its forecast) and never a new zone noted (which queues a build).
         from weather_radar.server import locationcache
-        html = locationcache.serve_cached_only(lat, lon, zone, name, tz, theme)
+        html = locationcache.serve_cached_only(lat, lon, zone, name, tz, theme, source=source)
         if html is not None:
             return html
         return HTMLResponse(status_code=503, headers={"Retry-After": "60"}, content=(
@@ -686,11 +726,12 @@ def location(lat: float, lon: float, name: str = None, tz: str = None, theme: st
     if zone and not fixture:
         from weather_radar.server import locationcache
         try:
-            html = locationcache.serve(lat, lon, zone, name, tz, theme)
+            html = locationcache.serve(lat, lon, zone, name, tz, theme, source=source)
             if html is not None:
                 return html
-            locationcache.note_zone(lat, lon, zone)
+            locationcache.note_zone(lat, lon, zone, source)
         except Exception:
             logger.warning("cached location page failed for %s,%s; serving it uncached", lat, lon, exc_info=True)
-    return location_page(lat, lon, script_json(name or ""), script_json(tz or ""), script_json(theme), name=name)
+    return location_page(lat, lon, script_json(name or ""), script_json(tz or ""), script_json(theme), name=name,
+                         source=source)
 

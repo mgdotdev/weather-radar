@@ -245,11 +245,11 @@ def test_a_cached_series_is_read_not_recomputed(world, monkeypatch):
     from weather_radar.lib import seriescache
     now = NOWS[1]
     full = world.full_series()
-    monkeypatch.setattr(pointseries, "_token", lambda kind, attr: 1.0)
+    monkeypatch.setattr(pointseries, "_token", lambda kind, attr, source=None: 1.0)
     monkeypatch.setattr(seriescache, "get", lambda path, token: {"features": [
         {"properties": {"temperature": 55.5, "time": int(t * 1000)}} for t, _ in full["temperature"]]}
         if "temperature" in path else None)
-    monkeypatch.setattr(seriescache, "path_for", lambda kind, attr, lat, lon, dt: f"{kind}/{attr}")
+    monkeypatch.setattr(seriescache, "path_for", lambda kind, attr, lat, lon, dt, source=None: f"{kind}/{attr}")
     samples, _p, how = pointnow.now_samples(LAT, LON, now)
     assert how["temperature"] == {"from": "series-cache"} and all(v == 55.5 for _t, v in samples["temperature"])
     assert how["dewpoint"]["from"] == "grid"                 # (the rest: the grids the outlook just loaded)

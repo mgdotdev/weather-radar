@@ -57,35 +57,41 @@ BUNDLE_DIR = os.path.join(CACHE_ROOT, "weather-radar-bundles")
 MAX_FRAMES = 5000
 
 
-def _bundle_key(model, lat, lon, width, height, kind):
+def _bundle_key(model, lat, lon, width, height, kind, source=None):
     """Stable directory name for a bundle. Rounded coords so trivially-different
     centers (float noise) map to one bundle; kind is included since it changes
-    the ensemble. dt is deliberately NOT included (see module docstring)."""
+    the ensemble. dt is deliberately NOT included (see module docstring). `source` (a forecast source name; None
+    is the default one) is part of the key for every source but the NBM (whose keys are as they were before
+    sources existed), and not for air quality, which is the same under every source."""
+    from weather_radar.lib import source as forecast_sources
+    src = forecast_sources.get(source)
     sig = f"{model}|{kind}|{round(lat, 6)}|{round(lon, 6)}|{round(width, 1)}|{round(height, 1)}"
-    from weather_radar.lib.nbm import content_version
-    if content_version(str(model)) > 1:          # (see nbm.CONTENT_VERSIONS; unlisted models keep their keys)
-        sig += f"|c{content_version(str(model))}"
+    cv = src.content_version(str(model))
+    if cv > 1:                                   # (see nbm.CONTENT_VERSIONS; unlisted models keep their keys)
+        sig += f"|c{cv}"
+    if kind != "aqi" and src.cache_tag:
+        sig += f"|s:{src.cache_tag}"
     return hashlib.sha256(sig.encode()).hexdigest()[:16]
 
 
-def _bundle_dir(model, lat, lon, width, height, kind):
+def _bundle_dir(model, lat, lon, width, height, kind, source=None):
     """On-disk directory holding the bundle's layer files."""
-    return os.path.join(BUNDLE_DIR, _bundle_key(model, lat, lon, width, height, kind))
+    return os.path.join(BUNDLE_DIR, _bundle_key(model, lat, lon, width, height, kind, source))
 
 
 # --- Data-version tokens ----------------------------------------------------
 
-def _source_token(model, kind):
-    """The CURRENT data-version token for (model, kind), cheap enough for a
-    request path (no data resolution), or None if it can't be determined. Same
+def _source_token(model, kind, source=None):
+    """The CURRENT data-version token for (model, kind) in forecast source `source` (None: the default one),
+    cheap enough for a request path (no data resolution), or None if it can't be determined. Same
     scale as the token a layer is stamped with, so equality means "built from the
     data we have now"."""
     try:
         if kind == "aqi":
             from weather_radar.lib import aqi
             return aqi.disk_cycle_token(model) or None
-        from weather_radar.lib import nbm
-        return nbm.cycle_token(model) or None
+        from weather_radar.lib import source as forecast_sources
+        return forecast_sources.get(source).cycle_token(model) or None
     except Exception:
         pass
     return None
@@ -145,7 +151,7 @@ def _write_bundle(dirpath, header, frame_iter):
 
 
 def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
-                       items, token, rng=None):
+                       items, token, rng=None, source=None):
     """Persist frames a request had to compute live as a new layer, in the
     background (the response has already been streamed).
 
@@ -156,7 +162,7 @@ def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
     few frames were computed to be worth a file, or on any error."""
     if token is None or len(items) < bundlestore.MIN_LAYER_FRAMES:
         return False
-    if _missing_hours(model, kind):
+    if _missing_hours(model, kind, source):
         return False
     try:
         scale, offset = framing.choose_scale(uom)
@@ -170,7 +176,7 @@ def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
         if rng:
             header["range"] = rng
         data, epochs = bundlestore.pack_layer(_meta_object(header, scale, offset), items)
-        dirpath = _bundle_dir(model, lat, lon, width, height, kind)
+        dirpath = _bundle_dir(model, lat, lon, width, height, kind, source)
     except Exception:
         logger.warning("could not pack request layer", exc_info=True)
         return False
@@ -189,15 +195,15 @@ def save_request_layer(model, lat, lon, width, height, kind, uom, coords,
 
 # --- Building (background builder) ------------------------------------------
 
-def _missing_hours(model, kind):
+def _missing_hours(model, kind, source=None):
     """True if the NBM data behind (model, kind) was loaded with some forecast hours missing for now (a failed
     download, retried within a minute; see nbm.incomplete). Frames from it are not stored: they would cover a short
     window but carry the current data token, so they'd be served as up to date until the next forecast cycle."""
     if kind == "aqi":
         return False
     try:
-        from weather_radar.lib import nbm
-        if nbm.incomplete(model):
+        from weather_radar.lib import source as forecast_sources
+        if forecast_sources.get(source).incomplete(model):
             logger.warning("not storing frames for %s: its forecast hours aren't all loaded yet (retried soon)", model)
             return True
     except Exception:
@@ -248,14 +254,14 @@ def _build_bundle_aqi(model, lat, lon, width, height, kind, dt):
     return header, frames()
 
 
-def build_bundle(model, lat, lon, width, height, kind, dt=3600):
+def build_bundle(model, lat, lon, width, height, kind, dt=3600, source=None):
     """Compute the animation for a watched URL at its own `dt` across the whole
     forecast window and append it to the bundle as a layer. Returns the bundle
     directory on success, or None.
 
     Dispatches on `kind`: AQI uses the NAQFC spline path; everything else uses
     the ensemble path. Heavy — run in the background builder, not on a request."""
-    dirpath = _bundle_dir(model, lat, lon, width, height, kind)
+    dirpath = _bundle_dir(model, lat, lon, width, height, kind, source)
 
     if kind == "aqi":
         built = _build_bundle_aqi(model, lat, lon, width, height, kind, dt)
@@ -280,7 +286,8 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
     coord = MapCoordinate(lat, lon)
     area = CoordinateArea(coord, width, height)
     ensemble_class = ensemble_class_for(kind)
-    ensemble = ensemble_class(area, model)
+    from weather_radar.lib import source as forecast_sources
+    ensemble = ensemble_class(area, model, forecast_sources.get(source))
 
     # Range (also yields the forecast window that anchors the frame grid).
     rng = ensemble.value_range()
@@ -317,11 +324,11 @@ def build_bundle(model, lat, lon, width, height, kind, dt=3600):
     if not models:
         return None
 
-    if _missing_hours(model, kind):
+    if _missing_hours(model, kind, source):
         return None                     # (the builder tries again on its next pass, by when they are back)
     # Version token read AFTER the models exist (so it describes the data they
     # were fit from).
-    token = _source_token(model, kind)
+    token = _source_token(model, kind, source)
     header = {
         "type": "range",
         "range": rng,
@@ -390,14 +397,14 @@ def _first_layer_with_range(layer_list):
     return None
 
 
-def read_bundle_range(model, lat, lon, width, height, kind):
+def read_bundle_range(model, lat, lon, width, height, kind, source=None):
     """Return the bundle's stored `range` (min/max/uom/start/end/extent)
     if any current layer carries one, else None. Reads only layer headers —
     cheap, no grid load. Used by the prefetch/range endpoints so a
     watched url's color range + forecast window come WITHOUT the usual
     resolve/fetch (the frames then stream from the same bundle)."""
-    dirpath = _bundle_dir(model, lat, lon, width, height, kind)
-    ls = bundlestore.usable_layers(dirpath, _source_token(model, kind))
+    dirpath = _bundle_dir(model, lat, lon, width, height, kind, source)
+    ls = bundlestore.usable_layers(dirpath, _source_token(model, kind, source))
     meta = _first_layer_with_range(ls)
     if meta is None:
         return None
@@ -469,14 +476,14 @@ class BundleFeed:
             yield framing.record(payload)
 
 
-def open_bundle_feed(model, lat, lon, width, height, kind, epochs):
+def open_bundle_feed(model, lat, lon, width, height, kind, epochs, source=None):
     """A BundleFeed for the requested `epochs`, or None when the bundle can't
     supply any of them (no bundle, stale generation, or no overlap)."""
     wanted = {int(e) for e in epochs}
     if not wanted:
         return None
-    dirpath = _bundle_dir(model, lat, lon, width, height, kind)
-    ls = bundlestore.usable_layers(dirpath, _source_token(model, kind))
+    dirpath = _bundle_dir(model, lat, lon, width, height, kind, source)
+    ls = bundlestore.usable_layers(dirpath, _source_token(model, kind, source))
     if not ls:
         return None
     held = set()
@@ -539,12 +546,12 @@ def _params_for_url(url):
     }
 
 
-def _bundle_is_fresh(model, lat, lon, width, height, kind):
+def _bundle_is_fresh(model, lat, lon, width, height, kind, source=None):
     """Builder-side freshness check: True if the bundle has a layer built from
     the data we have NOW. Cheap (a directory listing + a token read), but it may
     touch the grid, so this is for the BACKGROUND builder only — never a request
     path."""
-    dirpath = _bundle_dir(model, lat, lon, width, height, kind)
+    dirpath = _bundle_dir(model, lat, lon, width, height, kind, source)
     ls = bundlestore.layers(dirpath)
     if not ls:
         return False
@@ -556,7 +563,7 @@ def _bundle_is_fresh(model, lat, lon, width, height, kind):
             from weather_radar.lib import aqi
             base, _nowcast = aqi._parse_pollutant(model)
             aqi.ensure_grid(base)
-        token = _source_token(model, kind)
+        token = _source_token(model, kind, source)
         if token is None:
             return True    # can't tell what's current: keep what we have, don't rebuild in a loop
         return any(abs(t - token) < bundlestore.TOKEN_EPS for t in toks)
@@ -565,19 +572,28 @@ def _bundle_is_fresh(model, lat, lon, width, height, kind):
         return True
 
 
-def build_for_url(url):
-    """Build (and persist) the first layer for one watched URL. Skips the heavy
-    rebuild if the bundle already has a layer from the current data, so a
-    steady-state builder pass is cheap. Returns True if a bundle exists (fresh
-    or freshly built) for the URL afterward."""
+def build_for_url(url, source=None):
+    """Build (and persist) the first layer for one watched URL, in forecast source `source` (None: the active one). Skips the heavy rebuild if the bundle already has a layer from the current data,
+    so a steady-state builder pass is cheap. Returns True if a bundle exists (fresh or freshly built) for the URL
+    afterward. A layer the source doesn't serve has no bundle (not a failure); an air-quality bundle is the same
+    under every source."""
+    from weather_radar.lib import source as forecast_sources
+    return _build_for_url_in(url, forecast_sources.normalize(source))
+
+
+def _build_for_url_in(url, source):
+    from weather_radar.lib import source as forecast_sources
     p = _params_for_url(url)
     if p is None:
         return False
+    src = forecast_sources.get(source)
+    if p["kind"] != "aqi" and not src.supports(p["model"]):
+        return True
     if _bundle_is_fresh(p["model"], p["lat"], p["lon"], p["width"], p["height"],
-                        p["kind"]):
+                        p["kind"], src.name):
         return True
     b = build_bundle(p["model"], p["lat"], p["lon"], p["width"], p["height"],
-                     p["kind"], p["dt"])
+                     p["kind"], p["dt"], src.name)
     return b is not None
 
 
@@ -610,20 +626,22 @@ def _other_model_urls(url):
 _hotcache_down = set()          # non-empty while the last pass found the hot cache unavailable
 
 
-def _keep_hot(url):
+def _keep_hot(url, source=None):
     """Build/refresh one map URL's bundle and warm the point series of its pins (a graph URL: its series; a
-    location URL: its page's)."""
+    location URL: its page's), in forecast source `source` (None: the active one)."""
+    from weather_radar.lib import source as forecast_sources
+    source = forecast_sources.normalize(source)
     try:
-        build_for_url(url)
+        build_for_url(url, source)
     except Exception:
-        logger.warning("bundle builder: failed for %s", url, exc_info=True)
+        logger.warning("bundle builder: failed for %s (%s)", url, source, exc_info=True)
     # Same pass, same process: the grid the bundle just loaded is reused
     # here, so keeping a map's pins / a watched graph warm adds no parse.
     try:
         from weather_radar.server import pointseries
-        pointseries.warm_url(url)
+        pointseries.warm_url(url, sources=[source])
     except Exception:
-        logger.warning("series pre-warm failed for %s", url, exc_info=True)
+        logger.warning("series pre-warm failed for %s (%s)", url, source, exc_info=True)
 
 
 def _build_pass():
@@ -643,26 +661,45 @@ def _build_pass():
         return
     urls = watched.get("urls", []) if isinstance(watched, dict) else []
     every = set(watched.get("all_models", [])) if isinstance(watched, dict) else set()
+    # The whole pass for the source the pages show, then (the admin's "keep all sources hot") again for each other
+    # source, so a long first build of another source never holds up what is on screen.
+    from weather_radar.lib import source as forecast_sources
+    hot = forecast_sources.hot_names()
+    for source in hot:
+        try:
+            _build_pass_for(urls, every, source, hot)
+        except Exception:
+            logger.warning("bundle builder: the pass for %s failed", source, exc_info=True)
+    try:                              # (NBM runs hourly: drop the files of the runs no longer read, shown or not)
+        from weather_radar.lib import nbm
+        nbm.prune_old_runs()
+    except Exception:
+        logger.warning("pruning old NBM runs failed", exc_info=True)
+
+
+def _build_pass_for(urls, every, source, hot):
+    """One builder pass in forecast source `source`; `hot` is every source the hot cache keeps (their location
+    pages are kept, whichever is being built)."""
     # First what each watched URL shows now, so a long first build of the other models (below) never
     # holds up refreshing the models that are actually open.
     for url in urls:
-        _keep_hot(url)
+        _keep_hot(url, source)
     # Then, for the URLs kept hot for every model, every other model of the legend's dropdown, and (once those
     # grids are loaded) the location page of every pin of every watched map, which reads them all.
     for url in urls:
         if url in every:
             for other in _other_model_urls(url):
-                _keep_hot(other)
+                _keep_hot(other, source)
         try:
             from weather_radar.server import pointseries
-            pointseries.warm_url(url, True)
+            pointseries.warm_url(url, True, [source])
         except Exception:
             logger.warning("location pre-warm failed for %s", url, exc_info=True)
     # Last, the hot location pages' cached forecasts, from the series just warmed. ("Now" has its own loop, so
     # it never waits for this; see locationcache.)
     try:
         from weather_radar.server import locationcache
-        locationcache.refresh_future(locationcache.hot_points(urls))
+        locationcache.refresh_future(locationcache.hot_points(urls), sources=[source], keep=hot)
     except Exception:
         logger.warning("location page refresh failed", exc_info=True)
 

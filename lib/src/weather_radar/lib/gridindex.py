@@ -241,6 +241,116 @@ class GridBlock:
             np.asarray(block_cols, dtype=float) + self.cols[0])
 
 
+class RegularLatLonIndex:
+    """O(1) nearest-cell lookup on a regular latitude/longitude GRIB grid (ECMWF's 0.25 degree open data).
+
+    The same interface as LambertGridIndex (`query`, `box_cells`, `latlon_of`), so everything that fits an
+    area from a grid works on either. Cell (row, col) sits at lat1 + sy*row*dj, lon1 + sx*col*di; the
+    value of the cell is at flat index row * Ni + col. A grid that covers all 360 degrees wraps (ECMWF's
+    starts at 180E and runs east through the Greenwich meridian), so a box across that meridian is one
+    contiguous block whose column numbers run past Ni (the flat index takes them modulo Ni)."""
+
+    def __init__(self, *, ni, nj, di, dj, lat1, lon1, i_negative=False, j_positive=False):
+        self.nx, self.ny = int(ni), int(nj)
+        self.dx, self.dy = float(di), float(dj)           # degrees
+        self._lat1, self._lon1 = float(lat1), float(lon1)
+        self._sx = -1.0 if i_negative else 1.0
+        self._sy = 1.0 if j_positive else -1.0
+        self.global_lon = abs(self.nx * self.dx - 360.0) < 1e-6
+        self.signature = ("regular_ll", self.nx, self.ny, self.dx, self.dy, self._lat1, self._lon1,
+                          self._sx, self._sy)
+
+    @classmethod
+    def from_message(cls, get):
+        """Build from a GRIB message via `get(key)`; None when it isn't a regular lat/lon grid with rows
+        running along a parallel (the layout this index assumes)."""
+        if str(get("gridType")) != "regular_ll":
+            return None
+        try:
+            if int(get("jPointsAreConsecutive")) or int(get("alternativeRowScanning")):
+                return None
+        except Exception:
+            pass
+        return cls(ni=get("Ni"), nj=get("Nj"),
+                   di=get("iDirectionIncrementInDegrees"), dj=get("jDirectionIncrementInDegrees"),
+                   lat1=get("latitudeOfFirstGridPointInDegrees"),
+                   lon1=get("longitudeOfFirstGridPointInDegrees"),
+                   i_negative=bool(get("iScansNegatively")), j_positive=bool(get("jScansPositively")))
+
+    def _col_frac(self, lon):
+        """Fractional column of longitude(s): wrapped into one turn from the first column on a global grid."""
+        rel = (np.asarray(lon, dtype=float) - self._lon1) * self._sx
+        return (rel % 360.0 if self.global_lon else rel) / self.dx
+
+    def query(self, pts, k=1):
+        """Nearest cell for each [lat, lon] row of `pts`: (dist_m, flat idx), like cKDTree.query(k=1)."""
+        if k != 1:
+            raise NotImplementedError("RegularLatLonIndex supports k=1 only")
+        pts = np.atleast_2d(np.asarray(pts, dtype=float))
+        lat, lon = pts[:, 0], pts[:, 1]
+        finite = np.isfinite(lat) & np.isfinite(lon)
+        lat = np.where(finite, lat, 0.0)
+        lon = np.where(finite, lon, 0.0)
+        row = np.clip(np.rint((lat - self._lat1) / (self._sy * self.dy)), 0, self.ny - 1).astype(np.int64)
+        cf = np.rint(self._col_frac(lon)).astype(np.int64)
+        col = cf % self.nx if self.global_lon else np.clip(cf, 0, self.nx - 1)
+        clat, clon = self.latlon_of(row, col)
+        dlat = (lat - clat) * 111195.0
+        dlon = ((lon - clon + 180.0) % 360.0 - 180.0) * 111195.0 * np.cos(np.radians(lat))
+        dist = np.where(finite, np.hypot(dlat, dlon), np.inf)
+        return dist, row * self.nx + col
+
+    def latlon_of(self, rows, cols):
+        """Lat/lon of grid positions (row, col), possibly fractional. Longitudes come back in [-180, 180)."""
+        rows = np.asarray(rows, dtype=float)
+        cols = np.asarray(cols, dtype=float)
+        lat = self._lat1 + self._sy * rows * self.dy
+        return np.asarray(lat, dtype=float), _norm_lon(self._lon1 + self._sx * cols * self.dx)
+
+    def box_cells(self, s, n, w, e, edge_samples=128):
+        """The block of cells covering the box [s..n] x [w..e] (up to a cell past it on each side), or None
+        when the box doesn't overlap the grid. See LambertGridIndex.box_cells."""
+        s, n = sorted((float(s), float(n)))
+        w, e = float(w), float(e)
+        if not all(np.isfinite(v) for v in (s, n, w, e)):
+            return None
+        if e < w:                                      # across the antimeridian
+            e += 360.0
+        rf = (np.array([s, n]) - self._lat1) / (self._sy * self.dy)
+        r0, r1 = int(np.floor(rf.min())), int(np.ceil(rf.max()))
+        if r1 < 0 or r0 > self.ny - 1:
+            return None
+        r0, r1 = max(r0, 0), min(r1, self.ny - 1)
+        c0f = float(self._col_frac(w))
+        c1f = c0f + (e - w) / self.dx
+        c0, c1 = int(np.floor(c0f)), int(np.ceil(c1f))
+        if self.global_lon:
+            c1 = min(c1, c0 + self.nx - 1)             # (a box wider than the world is the world once)
+        else:
+            if c1 < 0 or c0 > self.nx - 1:
+                return None
+            c0, c1 = max(c0, 0), min(c1, self.nx - 1)
+        return LatLonBlock(self, r0, r1, c0, c1)
+
+
+class LatLonBlock:
+    """A contiguous rows x cols block of a RegularLatLonIndex grid (GridBlock's interface). On a global grid
+    the column numbers may run past the last column; `flat` wraps them."""
+
+    def __init__(self, index, r0, r1, c0, c1):
+        self._index = index
+        self.rows = np.arange(r0, r1 + 1, dtype=np.int64)
+        self.cols = np.arange(c0, c1 + 1, dtype=np.int64)
+        self.shape = (self.rows.size, self.cols.size)
+        R, C = np.meshgrid(self.rows, self.cols, indexing="ij")
+        self.flat = (R * index.nx + (C % index.nx)).ravel()
+        self.lats, self.lons = index.latlon_of(R.ravel(), C.ravel())
+
+    def latlon(self, block_rows, block_cols):
+        return self._index.latlon_of(np.asarray(block_rows, dtype=float) + self.rows[0],
+                                     np.asarray(block_cols, dtype=float) + self.cols[0])
+
+
 def _scan_lines(get):
     """(n_lines, line_len, consecutive) for a message that uses ALTERNATING-ROW
     scanning, else None. A "line" is a row (or a column when
@@ -329,7 +439,7 @@ def index_from_message(gid):
     """Return a lat/lon -> flat-index lookup for the open eccodes message `gid`
     exposing `.query(pts, k=1) -> (dist, idx)`.
 
-    Prefers the pyproj-based LambertGridIndex (validated against the message's
+    A regular lat/lon grid (ECMWF) gets a RegularLatLonIndex. Otherwise prefers the pyproj-based LambertGridIndex (validated against the message's
     own lat/lon arrays); falls back to a scipy cKDTree over every cell's lat/lon
     when pyproj is missing, the grid isn't a supported Lambert grid, or the
     projection fails validation.
@@ -339,6 +449,14 @@ def index_from_message(gid):
     index is cached by grid signature, and later messages on the same grid skip
     reading those arrays entirely."""
     import eccodes as ec
+
+    try:
+        regular = RegularLatLonIndex.from_message(lambda k: ec.codes_get(gid, k))
+    except Exception:
+        regular = None
+    if regular is not None:                       # (a plain lat/lon grid is arithmetic: nothing to validate)
+        with _VALIDATED_LOCK:
+            return _VALIDATED.setdefault(regular.signature, regular)
 
     cand = None
     try:
